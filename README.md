@@ -47,6 +47,25 @@ remains unverified, and the directional views may come from separate physical
 cameras. Establishing the directional-camera yaw inside the corresponding
 equirectangular panorama is the next important calibration step.
 
+## Example outputs
+
+The retrieval gallery places each query beside its five closest views from
+distinct panoramas and a random comparison. These examples show that the
+nearest neighbors often preserve facade structure, street orientation, or
+overall road composition more closely than the random image.
+
+![Example DINOv2 nearest-neighbor gallery](out/example_knn.png)
+
+Two manually selected pairs produce relatively coherent spatial blends. Their
+large-scale road, horizon, and skyline arrangements are compatible enough to
+make the transition readable. Ghosted buildings, trees, poles, and vehicles
+remain visible because the current baseline performs no geometric alignment.
+
+| Front-view pair, right to left | Left-view pair, left to right |
+| --- | --- |
+| ![Right-to-left blend between two front views](out/CVn4I69pfsFvTHO3hyaKYQ-front__to__iKSrm3vl34nes5kWrCBT5A-front__right-to-left.png) | ![Left-to-right blend between two left views](out/bXJhBHVw0wTrincrK4y7dA-left__to__dWIqH6LvcJ9KAoGf9FUv-A-left__left-to-right.png) |
+| `CVn4I69pfsFvTHO3hyaKYQ` → `iKSrm3vl34nes5kWrCBT5A` | `bXJhBHVw0wTrincrK4y7dA` → `dWIqH6LvcJ9KAoGf9FUv-A` |
+
 ## Dataset layout
 
 The complete dataset is approximately 70 GB and remains outside the repository.
