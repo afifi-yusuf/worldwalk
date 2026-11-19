@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WorldWalk</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='none' stroke='%23ffb454' stroke-width='3'/><path d='M3 16h26M16 3c5 4 5 22 0 26M16 3c-5 4-5 22 0 26' fill='none' stroke='%23ffb454' stroke-width='2'/></svg>">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M3 16h26M16 3c5 4 5 22 0 26M16 3c-5 4-5 22 0 26"/></svg>
+      <span>WorldWalk</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button data-page="journey" class="active" role="tab">Journey</button>
+      <button data-page="explore" role="tab">Explore</button>
+      <button data-page="study" role="tab">Study</button>
+    </nav>
+    <div class="status" id="status">connecting…</div>
+    <button class="icon-btn" id="help-btn" title="Help (?)">?</button>
+  </header>
+
+  <main>
+    <!-- ======================================================= Journey -->
+    <section id="page-journey" class="page active">
+      <canvas id="journey-canvas" class="viewer"></canvas>
+
+      <aside class="panel plan" id="plan-panel">
+        <div class="panel-head">
+          <h2>Plan a journey</h2>
+          <button class="icon-btn small" id="plan-collapse" title="Collapse">–</button>
+        </div>
+        <div class="panel-body">
+          <label class="field">
+            <span>From</span>
+            <div class="pick">
+              <select id="from-city"></select>
+              <button class="icon-btn" id="from-shuffle" title="Another panorama">↻</button>
+            </div>
+            <div class="pick-preview" id="from-preview"></div>
+          </label>
+
+          <div class="field">
+            <span>To</span>
+            <div class="seg-toggle" id="to-mode">
+              <button data-mode="place" class="active">A place</button>
+              <button data-mode="prompt">A description</button>
+            </div>
+            <div id="to-place">
+              <div class="pick">
+                <select id="to-city"></select>
+                <button class="icon-btn" id="to-shuffle" title="Another panorama">↻</button>
+              </div>
+              <div class="pick-preview" id="to-preview"></div>
+            </div>
+            <input id="to-prompt" type="text" placeholder="e.g. a snowy mountain village" hidden>
+          </div>
+
+          <label class="field">
+            <span>Through <em>optional</em></span>
+            <input id="style-prompt" type="text" placeholder="e.g. tree-lined streets, golden hour">
+          </label>
+          <label class="field">
+            <span>Waypoints <em>optional, comma separated</em></span>
+            <input id="waypoints" type="text" placeholder="e.g. harbour, forest path">
+          </label>
+
+          <div class="field">
+            <span>Length</span>
+            <div class="chips" id="length-chips">
+              <button data-deg="720">720°</button>
+              <button data-deg="1000" class="active">1000°</button>
+              <button data-deg="2000">2000°</button>
+              <input id="length-custom" type="number" min="240" max="10000" step="10" placeholder="custom">
+            </div>
+          </div>
+
+          <details class="advanced">
+            <summary>Advanced</summary>
+            <label class="row"><span>Matching model</span><select id="graph-model"></select></label>
+            <label class="row"><span>Prompt model</span><select id="text-model"></select></label>
+            <label class="row"><span>Degrees per panorama</span><input id="rot-pref" type="number" value="150" min="90" max="315" step="5"></label>
+            <label class="row"><span>Transition width</span><input id="width" type="number" value="60" min="20" max="120" step="5"></label>
+            <label class="row"><span>Prompt strength</span><input id="prompt-weight" type="range" min="0" max="2" step="0.1" value="0.6"></label>
+            <div class="weights">
+              <div class="weights-title">Edge score weights</div>
+              <label class="row"><span>Embedding</span><input data-w="embed" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+              <label class="row"><span>Structure</span><input data-w="struct" type="range" min="0" max="1" step="0.05" value="0.2"></label>
+              <label class="row"><span>Layout</span><input data-w="layout" type="range" min="0" max="1" step="0.05" value="0.2"></label>
+              <label class="row"><span>Colour</span><input data-w="color" type="range" min="0" max="1" step="0.05" value="0.1"></label>
+            </div>
+          </details>
+
+          <button class="primary" id="plan-btn">Plan journey</button>
+          <div class="plan-error" id="plan-error" hidden></div>
+
+          <div class="itinerary" id="itinerary"></div>
+        </div>
+      </aside>
+
+      <aside class="panel lab" id="lab-panel">
+        <div class="panel-head">
+          <h2>Blending</h2>
+          <button class="icon-btn small" id="lab-collapse" title="Collapse">–</button>
+        </div>
+        <div class="panel-body">
+          <label class="row"><span>Method</span>
+            <select id="opt-method">
+              <option value="cut">Hard cut</option>
+              <option value="linear">Linear cross-fade</option>
+              <option value="cosine">Cosine feather</option>
+              <option value="multiband" selected>Multi-band</option>
+              <option value="seam">Optimal seam</option>
+              <option value="seam_multiband">Seam + multi-band</option>
+            </select>
+          </label>
+          <label class="row"><span>Alignment</span>
+            <select id="opt-align">
+              <option value="none">None</option>
+              <option value="similarity" selected>Zoom + horizon</option>
+              <option value="flow">Flow morph</option>
+            </select>
+          </label>
+          <label class="row toggle"><span>Colour correction</span><input id="opt-color" type="checkbox" checked></label>
+          <label class="row toggle"><span>Blend in linear light</span><input id="opt-linear" type="checkbox" checked></label>
+          <label class="row"><span>Width ×<b id="opt-width-v">1.0</b></span><input id="opt-width" type="range" min="0.25" max="2.5" step="0.05" value="1"></label>
+          <label class="row"><span>Colour window ×<b id="opt-cw-v">2.0</b></span><input id="opt-cw" type="range" min="1" max="5" step="0.25" value="2"></label>
+          <label class="row"><span>Seam feather <b id="opt-sw-v">6°</b></span><input id="opt-sw" type="range" min="1" max="20" step="1" value="6"></label>
+          <label class="row"><span>Bands <b id="opt-bands-v">5</b></span><input id="opt-bands" type="range" min="1" max="7" step="1" value="5"></label>
+          <label class="row toggle"><span>Show windows &amp; seams</span><input id="opt-seams" type="checkbox"></label>
+        </div>
+      </aside>
+
+      <div class="empty-state" id="journey-empty">
+        <h1>Walk from one city to another<br>by turning around.</h1>
+        <p>Pick a start and a destination and plan a journey. Then drag, use the arrow keys or press <kbd>Space</kbd> to rotate.
+          Every turn carries you through panoramas that were matched for how they look, not where they are.</p>
+        <div class="empty-setup" id="setup-hint" hidden></div>
+      </div>
+
+      <div class="rate" id="rate-box" hidden>
+        <span>How smooth was this transition?</span>
+        <div class="stars" id="rate-stars">
+          <button data-r="1">1</button><button data-r="2">2</button><button data-r="3">3</button><button data-r="4">4</button><button data-r="5">5</button>
+        </div>
+        <button class="link" id="rate-skip">skip</button>
+      </div>
+
+      <div class="hud" id="hud" hidden>
+        <div class="hud-row">
+          <button class="icon-btn play" id="play-btn" title="Auto-rotate (Space)">▶</button>
+          <select id="speed" title="Rotation speed">
+            <option value="10">10°/s</option>
+            <option value="20" selected>20°/s</option>
+            <option value="40">40°/s</option>
+            <option value="80">80°/s</option>
+          </select>
+          <button class="icon-btn" id="prev-tr" title="Previous transition (P)">⏮</button>
+          <button class="icon-btn" id="next-tr" title="Next transition (N)">⏭</button>
+          <div class="hud-place" id="hud-place"></div>
+          <div class="hud-deg" id="hud-deg"></div>
+        </div>
+        <div class="track" id="track"><div class="playhead" id="playhead"></div></div>
+        <div class="hud-meta" id="hud-meta"></div>
+      </div>
+
+      <div class="minimap" id="journey-map" hidden></div>
+    </section>
+
+    <!-- ======================================================= Explore -->
+    <section id="page-explore" class="page">
+      <div class="explore">
+        <div class="explore-map" id="explore-map"></div>
+        <div class="explore-main">
+          <div class="explore-viewer">
+            <canvas id="explore-canvas" class="viewer"></canvas>
+            <div class="explore-caption" id="explore-caption">Click a panorama on the map</div>
+            <button class="pill" id="explore-back" hidden>← back to panorama</button>
+            <div class="pin-bar">
+              <button class="pill" id="pin-btn" title="Remember the view you are facing as side A">📌 Pin view as A</button>
+              <button class="pill accent" id="blend-btn" hidden>Blend A → this view</button>
+            </div>
+          </div>
+          <div class="explore-tabs">
+            <nav class="subtabs">
+              <button data-sub="neighbors" class="active">Graph neighbours</button>
+              <button data-sub="compare">Compare models</button>
+              <button data-sub="search">Prompt search</button>
+            </nav>
+            <div class="sub active" id="sub-neighbors">
+              <div class="sub-head">
+                <span id="nb-label">Transitions out of the view you're facing</span>
+                <select id="nb-model"></select>
+              </div>
+              <div class="cards" id="nb-cards"></div>
+            </div>
+            <div class="sub" id="sub-compare">
+              <div class="sub-head"><span>Nearest views by raw embedding similarity (same query view)</span></div>
+              <div class="compare" id="compare"></div>
+            </div>
+            <div class="sub" id="sub-search">
+              <form class="sub-head" id="search-form">
+                <input id="search-q" type="text" placeholder="describe a scene: a canal with boats, desert highway at dusk…">
+                <select id="search-model"></select>
+                <button class="primary small" type="submit">Search</button>
+              </form>
+              <div class="cards" id="search-cards"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================= Study -->
+    <section id="page-study" class="page">
+      <div class="study">
+        <div class="study-head">
+          <div>
+            <h2>Which transition looks smoother?</h2>
+            <p>Both views show the same pair of panoramas blended two different ways (randomised and hidden). Watch them sweep through the transition, then choose. Keys: <kbd>←</kbd> left · <kbd>↓</kbd> can't tell · <kbd>→</kbd> right.</p>
+          </div>
+          <div class="study-count" id="study-count">0 judgements</div>
+        </div>
+        <div class="study-views">
+          <div class="study-view"><canvas id="study-left" class="viewer"></canvas><span class="tag">Left</span></div>
+          <div class="study-view"><canvas id="study-right" class="viewer"></canvas><span class="tag">Right</span></div>
+        </div>
+        <div class="study-buttons">
+          <button class="choice" data-c="left">◀ Left is smoother</button>
+          <button class="choice ghost" data-c="tie">Can't tell</button>
+          <button class="choice" data-c="right">Right is smoother ▶</button>
+        </div>
+        <details class="study-results" id="study-results">
+          <summary>Results so far</summary>
+          <div id="study-table"></div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <dialog id="help">
+    <h2>WorldWalk</h2>
+    <p>Each journey is one continuous panorama stitched from street-level 360° photos. Panoramas are matched by how their views
+      look (DINOv2, SigLIP 2, CLIP or EmbeddingGemma 2 embeddings, reranked with pixel descriptors) and joined where the
+      matching views meet.</p>
+    <table class="keys">
+      <tr><td><kbd>drag</kbd> / <kbd>←</kbd><kbd>→</kbd></td><td>rotate (keep turning to travel)</td></tr>
+      <tr><td><kbd>↑</kbd><kbd>↓</kbd></td><td>look up / down</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>auto-rotate</td></tr>
+      <tr><td><kbd>N</kbd> / <kbd>P</kbd></td><td>jump to next / previous transition</td></tr>
+      <tr><td><kbd>scroll</kbd> <kbd>+</kbd><kbd>-</kbd></td><td>zoom</td></tr>
+      <tr><td><kbd>R</kbd></td><td>reset view</td></tr>
+    </table>
+    <form method="dialog"><button class="primary">Close</button></form>
+  </dialog>
+
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

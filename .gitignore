@@ -1,0 +1,14 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Downloaded panoramas, embeddings, graphs, ratings (large, regenerable)
+data/
+
+# Secrets — copy .env.example to .env
+.env
+
+.DS_Store

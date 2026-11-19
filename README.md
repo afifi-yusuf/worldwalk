@@ -1,5 +1,14 @@
 # worldwalk
 
+> **Run the app**
+> ```bash
+> uv sync
+> uv run worldwalk fetch panoramax --place Paris --max 50      # or: fetch mapillary (needs MAPILLARY_ACCESS_TOKEN in .env)
+> uv run worldwalk level && uv run worldwalk embed --models dinov2,siglip2 && uv run worldwalk graph --model dinov2
+> uv run worldwalk serve                                       # → http://127.0.0.1:8000
+> ```
+> How it works, research commands and the code map: [docs/APP.md](docs/APP.md).
+
 ## Project Overview
 
 Our goal is to create an interactive 360° panorama viewer that allows users to travel between geographically distant locations by continuously rotating their view.
