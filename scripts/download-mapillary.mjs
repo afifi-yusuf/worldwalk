@@ -111,7 +111,19 @@ function metres(latA, lonA, latB, lonB) {
 
 // ---- discovery -------------------------------------------------------------
 
-const FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,captured_at,sequence,width,height,camera_type,creator';
+const FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,computed_rotation,captured_at,sequence,width,height,camera_type,creator';
+
+// Degrees between the camera's up direction and true up, from Mapillary's
+// reconstructed rotation (an angle-axis vector, world to camera, with the
+// camera's y axis pointing down). Empty when Mapillary has no reconstruction.
+function tiltDegrees(rotation) {
+  if (!rotation) return '';
+  const angle = Math.hypot(...rotation);
+  if (angle < 1e-9) return 0;
+  const [x, y, z] = rotation.map((v) => v / angle);
+  const upY = y * z * (1 - Math.cos(angle)) - x * Math.sin(angle); // y of world-up seen from the camera
+  return Number(((Math.acos(Math.max(-1, Math.min(1, -upY))) * 180) / Math.PI).toFixed(1));
+}
 
 async function discoverCity([name, lat, lon], wanted) {
   let seed = [...name].reduce((sum, ch) => sum * 31 + ch.charCodeAt(0), 7) >>> 0;
@@ -160,6 +172,7 @@ async function discoverCity([name, lat, lon], wanted) {
         sequence: image.sequence,
         creator: image.creator?.username ?? '',
         width: image.width,
+        tilt: tiltDegrees(image.computed_rotation),
       });
       if (kept.length >= wanted) break;
     }
@@ -239,13 +252,13 @@ async function download() {
     console.log(`\r${city.name}: ${done.length} panoramas          `);
     for (const image of done) {
       rows.push(
-        [`m${image.id}`, `${slug(city.name)}/${image.id}.jpg`, image.lat, image.lon, image.heading, city.name, image.captured, image.creator, image.sequence].join(',')
+        [`m${image.id}`, `${slug(city.name)}/${image.id}.jpg`, image.lat, image.lon, image.heading, city.name, image.captured, image.creator, image.sequence, image.tilt ?? ''].join(',')
       );
     }
   }
   fs.writeFileSync(
     path.join(outDir, 'panos.csv'),
-    ['panorama_id,file,lat,lon,heading,place,captured,creator,sequence', ...rows].join('\n') + '\n'
+    ['panorama_id,file,lat,lon,heading,place,captured,creator,sequence,tilt', ...rows].join('\n') + '\n'
   );
   console.log(`\n${rows.length} panoramas, ${(bytes / 1e9).toFixed(2)} GB, listed in data/mapillary/panos.csv`);
 }

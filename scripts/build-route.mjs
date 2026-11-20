@@ -22,6 +22,10 @@
 // panorama has no real position it may only join one that has; if no panorama
 // has a real position, every pair is allowed.
 //
+// Panoramas that have no position (when others do), are badly tilted, partly
+// black, dark, blurred or featureless are left out,
+// and no seam is placed where a strip is largely black.
+//
 // Output: public/route.json, read by the viewer.
 
 import fs from 'node:fs';
@@ -47,6 +51,13 @@ const DIM = STRIP_CELLS * ROWS * CHANNELS + 1;
 const PROJECTED = 64; // length of the short descriptor used by the first stage
 const SHORTLIST = 16; // candidates per pair re-scored exactly
 const MIN_KM = 0.5;
+// Panoramas that cannot give a believable seam are left out of the route.
+const MAX_TILT = 8; // degrees off level (from the source's camera rotation, when known)
+const MAX_BLACK = 0.05; // share of the band that is black: half-sphere cameras, masks
+const MIN_BRIGHTNESS = 0.3; // mean brightness of the band: night shots, tunnels
+const MIN_SHARPNESS = 0.1; // spread of the Laplacian at 2048 px: blur, haze, pictures of nothing
+const MIN_STRIP_CONTRAST = 0.06; // a seam needs something to line up, not a blank wall
+const BLACK = 0.03; // a cell darker than this counts as black
 
 // ---- worker: best seam for each pair ---------------------------------------
 
@@ -138,8 +149,7 @@ if (!fs.existsSync(panosFile)) {
   console.error('public/panos.json is missing. Run "npm run prepare-data" first.');
   process.exit(1);
 }
-const panos = JSON.parse(fs.readFileSync(panosFile, 'utf8'));
-const n = panos.length;
+const everyPano = JSON.parse(fs.readFileSync(panosFile, 'utf8'));
 const exhaustive = process.argv.includes('--exhaustive');
 const threads = Math.max(1, Math.min(os.availableParallelism() - 1, 12));
 
@@ -184,6 +194,17 @@ async function cellFeatures(id) {
   return cells;
 }
 
+// Share of black cells and mean brightness over the band of rows used.
+function bandQuality(cells) {
+  let black = 0, sum = 0;
+  const count = HEADINGS * ROWS;
+  for (let i = 0; i < count; i++) {
+    sum += cells[i * CHANNELS];
+    if (cells[i * CHANNELS] < BLACK) black++;
+  }
+  return { black: black / count, brightness: sum / count };
+}
+
 // Descriptor of the strip centred on the seam at heading index h (the seam is
 // the left edge of column h).
 function stripDescriptor(cells, h, out, offset) {
@@ -209,6 +230,96 @@ function stripDescriptor(cells, h, out, offset) {
   out[k] = mean * MEAN_WEIGHT * Math.sqrt(count);
 }
 
+// How much fine detail the panorama holds: the standard deviation of the
+// Laplacian over the band of rows used, at 2048 pixels wide. Blurred, hazy and
+// featureless pictures score low.
+async function sharpness(id) {
+  const width = 2048, height = 1024;
+  const { data } = await sharp(path.join(root, 'public', 'panos', `${id}.jpg`))
+    .resize(width, height, { fit: 'fill' })
+    .greyscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const top = Math.round((height * (90 - LAT_TOP)) / 180);
+  const bottom = Math.round((height * (90 - LAT_BOTTOM)) / 180);
+  let count = 0, sum = 0, squares = 0;
+  for (let y = top; y < bottom; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x;
+      const laplacian = (data[i - 1] + data[i + 1] + data[i - width] + data[i + width] - 4 * data[i]) / 255;
+      sum += laplacian;
+      squares += laplacian * laplacian;
+      count++;
+    }
+  }
+  return Math.sqrt(squares / count - (sum / count) ** 2);
+}
+
+// A seam is not allowed where much of its strip is black, or where the strip
+// is so uniform that there is nothing for the two sides to agree on.
+function stripUsable(cells, h) {
+  let black = 0, sum = 0, squares = 0;
+  const half = STRIP_CELLS / 2;
+  for (let s = 0; s < STRIP_CELLS; s++) {
+    const col = (h - half + s + HEADINGS) % HEADINGS;
+    for (let row = 0; row < ROWS; row++) {
+      const y = cells[(col * ROWS + row) * CHANNELS];
+      if (y < BLACK) black++;
+      sum += y;
+      squares += y * y;
+    }
+  }
+  const count = STRIP_CELLS * ROWS;
+  const contrast = Math.sqrt(Math.max(squares / count - (sum / count) ** 2, 0));
+  return black <= 0.1 * count && contrast >= MIN_STRIP_CONTRAST;
+}
+
+let clock = Date.now();
+const lap = () => `${((Date.now() - clock) / 1000).toFixed(1)} s` + ((clock = Date.now()), '');
+
+console.log(`Reading ${everyPano.length} panoramas…`);
+const everyCells = new Array(everyPano.length);
+let read = 0;
+await Promise.all(
+  Array.from({ length: 8 }, async () => {
+    for (let p = read++; p < everyPano.length; p = read++) everyCells[p] = await cellFeatures(everyPano[p].id);
+  })
+);
+const dropped = { 'without a position': 0, tilted: 0, 'partly black': 0, dark: 0, 'blurred or featureless': 0 };
+// Once some panoramas have real positions, ones without (the Metropolis
+// subset, until its coordinates arrive) cannot be placed on the map or kept
+// apart from their neighbours, so they stay out of the route.
+const isPlaced = (pano) => !pano.placeholder && Number.isFinite(pano.lat) && Number.isFinite(pano.lon);
+const somePlaced = everyPano.some(isPlaced);
+const keep = everyPano.map((pano, p) => {
+  if (somePlaced && !isPlaced(pano)) return dropped['without a position']++, false;
+  const { black, brightness } = bandQuality(everyCells[p]);
+  if (pano.tilt > MAX_TILT) return dropped.tilted++, false;
+  if (black > MAX_BLACK) return dropped['partly black']++, false;
+  if (brightness < MIN_BRIGHTNESS) return dropped.dark++, false;
+  return true;
+});
+// Sharpness needs a larger copy of the image, so it is only measured for the
+// panoramas that passed the cheaper checks.
+let measured = 0;
+await Promise.all(
+  Array.from({ length: 8 }, async () => {
+    for (let p = measured++; p < everyPano.length; p = measured++) {
+      if (keep[p] && (await sharpness(everyPano[p].id)) < MIN_SHARPNESS) {
+        keep[p] = false;
+        dropped['blurred or featureless']++;
+      }
+    }
+  })
+);
+const panos = everyPano.filter((_, p) => keep[p]);
+const panoCells = everyCells.filter((_, p) => keep[p]);
+const n = panos.length;
+console.log(
+  `  done in ${lap()}. Using ${n}; left out ` +
+    Object.entries(dropped).map(([why, count]) => `${count} ${why}`).join(', ') + '.'
+);
+
 const shared = (Type, length) => new Type(new SharedArrayBuffer(length * Type.BYTES_PER_ELEMENT));
 const full = shared(Float32Array, n * HEADINGS * DIM);
 const fullNorms = shared(Float32Array, n * HEADINGS);
@@ -221,15 +332,11 @@ const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) + 0.5) / 4294
 const gaussian = () => Math.sqrt(-2 * Math.log(random())) * Math.cos(2 * Math.PI * random());
 const projection = Float32Array.from({ length: DIM * PROJECTED }, () => gaussian() / Math.sqrt(PROJECTED));
 
-let clock = Date.now();
-const lap = () => `${((Date.now() - clock) / 1000).toFixed(1)} s` + ((clock = Date.now()), '');
-
 console.log(`Describing ${n} panoramas (${HEADINGS} headings each)…`);
-let described = 0;
-await Promise.all(
-  Array.from({ length: 8 }, async () => {
-    for (let p = described++; p < n; p = described++) {
-      const cells = await cellFeatures(panos[p].id);
+{
+  {
+    for (let p = 0; p < n; p++) {
+      const cells = panoCells[p];
       for (let h = 0; h < HEADINGS; h++) {
         const index = p * HEADINGS + h;
         stripDescriptor(cells, h, full, index * DIM);
@@ -244,10 +351,12 @@ await Promise.all(
           shortSum += value * value;
         }
         shortNorms[index] = shortSum;
+        // An infinite norm makes every seam at this heading cost infinity.
+        if (!stripUsable(cells, h)) fullNorms[index] = shortNorms[index] = Infinity;
       }
     }
-  })
-);
+  }
+}
 console.log(`  done in ${lap()}`);
 
 const position = shared(Float64Array, n * 2).fill(NaN);
@@ -349,13 +458,13 @@ if (unusable) console.log(`  WARNING: ${unusable} seams join pairs that were not
 
 fs.writeFileSync(
   path.join(root, 'public', 'route.json'),
-  JSON.stringify({ measure: 'seam-strip RMS difference, lower is better', stripDegrees: STRIP_CELLS * CELL_DEG, stops }, null, 1)
+  JSON.stringify({ measure: 'seam-strip RMS difference, lower is better', stripDegrees: STRIP_CELLS * CELL_DEG, leftOut: dropped, stops }, null, 1)
 );
 
 // Placeholder positions follow the route so the made-up cities change in
 // blocks along the journey instead of at random.
 if (allowAll && panos.some((p) => p.placeholder)) {
   tour.forEach((index, i) => Object.assign(panos[index], placeholderPosition(i, n)));
-  fs.writeFileSync(panosFile, JSON.stringify(panos, null, 1));
+  fs.writeFileSync(panosFile, JSON.stringify(everyPano, null, 1));
 }
 console.log(`Wrote public/route.json (${n} stops).`);

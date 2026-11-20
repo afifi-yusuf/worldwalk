@@ -4,6 +4,7 @@ import '@fontsource/barlow-condensed/500.css';
 import '@fontsource/barlow-condensed/600.css';
 import './style.css';
 import * as THREE from 'three';
+import { distanceKm, located } from './geo.js';
 import { initMap } from './map.js';
 
 // The viewer treats rotation as a line, not a circle: `travel` is the
@@ -205,6 +206,7 @@ function matchedRoute(stops) {
 let route = uniformRoute();
 let routes = { manifest: route, matched: null };
 let cursor = 0; // stop under the view centre, kept between frames
+let origin = 0; // travel position the journey started from
 
 function stopAt(travel) {
   while (travel >= route.seamAfter(cursor)) cursor++;
@@ -361,6 +363,15 @@ window.addEventListener('keydown', (e) => {
     keys.add(e.key);
     turn = null;
     e.preventDefault();
+  } else if (e.key === 'n' || e.key === 'N' || e.key === 'p' || e.key === 'P') {
+    // Review aid: turn straight to the next or previous seam.
+    const k = stopAt(state.travel);
+    const forward = e.key.toLowerCase() === 'n';
+    const nearSeam = (s) => Math.abs(route.seamAfter(s) - state.travel) < 1 * DEG;
+    const to = forward ? route.seamAfter(nearSeam(k) ? k + 1 : k) : route.seamAfter(nearSeam(k - 1) ? k - 2 : k - 1);
+    dismissIntro();
+    ui.autoRotate.checked = false;
+    turn = reducedMotion.matches ? ((state.travel = to), null) : { from: state.travel, to, start: performance.now(), duration: 1400 };
   } else if (e.key === 't' || e.key === 'T') {
     setTuning(ui.tuning.hidden);
   } else if (e.key === 'Escape') {
@@ -404,7 +415,10 @@ function setRoute(name) {
   if (!routes[name]) name = 'manifest';
   route = routes[name];
   cursor = 0;
-  state.travel = 0;
+  odometerStop = null;
+  travelledKm = 0;
+  // Start a quarter turn before the first seam, inside stop 0.
+  state.travel = origin = route.seamAfter(0) - 90 * DEG;
   turn = null;
   ribbonStops.forEach((stop) => (stop.segment = null));
   document.querySelectorAll('input[name="routeMode"]').forEach((radio) => {
@@ -500,6 +514,8 @@ const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) 
 let last = performance.now();
 let shownTitle = null;
 let shownMeta = '';
+let odometerStop = null;
+let travelledKm = 0;
 
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -516,7 +532,7 @@ function frame(now) {
     if (ui.autoRotate.checked && !drag) rate += 12;
     state.travel += rate * DEG * dt;
   }
-  if (!introGone && Math.abs(state.travel) > 25 * DEG) dismissIntro();
+  if (!introGone && Math.abs(state.travel - origin) > 25 * DEG) dismissIntro();
 
   resize();
 
@@ -568,9 +584,17 @@ function frame(now) {
   }
   const credit = pano.credit ? `Image: ${pano.credit}` : '';
   if (ui.credit.textContent !== credit) ui.credit.textContent = credit;
-  const turns = Math.abs(state.travel) / (2 * Math.PI);
+  // Odometer: distance between the places of every stop passed through.
+  if (odometerStop === null) odometerStop = current;
+  for (; odometerStop !== current; odometerStop += Math.sign(current - odometerStop)) {
+    const here = route.pano(odometerStop);
+    const there = route.pano(odometerStop + Math.sign(current - odometerStop));
+    if (located(here) && located(there)) travelledKm += distanceKm(here, there);
+  }
+  const turns = Math.abs(state.travel - origin) / TAU;
   const meta =
-    `Stop ${position + 1} of ${route.length()} · ${turns.toFixed(1)} ${turns.toFixed(1) === '1.0' ? 'turn' : 'turns'} from the start` +
+    `Stop ${position + 1} of ${route.length()} · ${turns.toFixed(1)} ${turns.toFixed(1) === '1.0' ? 'turn' : 'turns'}` +
+    (travelledKm >= 1 ? ` · ${Math.round(travelledKm).toLocaleString()} km travelled` : '') +
     (pano.placeholder ? ' · placeholder location' : '');
   if (meta !== shownMeta) ui.meta.textContent = shownMeta = meta;
 
@@ -578,7 +602,18 @@ function frame(now) {
   if (loading !== (ui.status.textContent !== '')) ui.status.textContent = loading ? 'Loading panorama…' : '';
 
   updateRibbon(current);
-  map?.update(pano, mod(state.travel + route.offset(current), TAU) / DEG);
+  // The map's flight is tied to the seam: it leaves as the seam comes into
+  // view on the right and lands as the seam leaves on the left.
+  const FLIGHT = 45 * DEG;
+  const crossed = THREE.MathUtils.clamp((FLIGHT - (seamHeading - state.travel)) / (2 * FLIGHT), 0, 1);
+  const compass = (stopPano, s) => (stopPano.heading ?? 0) + (state.travel + route.offset(s)) / DEG;
+  map?.update({
+    from: before,
+    to: after,
+    t: crossed * crossed * (3 - 2 * crossed),
+    bearingFrom: compass(before, k),
+    bearingTo: compass(after, k + 1),
+  });
 
   requestAnimationFrame(frame);
 }
@@ -604,7 +639,7 @@ async function start() {
   buildRibbon();
   requestAnimationFrame(frame);
   // The globe loads in the background so it never holds up the viewer.
-  initMap(panos, (pano) => travelToPosition(route.positionOf(pano)))
+  initMap(panos)
     .then((ready) => (map = ready))
     .catch((error) => console.error('Map failed to load', error));
 }

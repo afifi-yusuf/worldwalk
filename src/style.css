@@ -165,22 +165,89 @@ kbd {
 
 /* ---- globe ---------------------------------------------------------------- */
 
-#map {
+#maps {
+  --map-w: clamp(170px, min(21vw, 31vh), 360px);
   position: fixed;
   top: var(--edge);
   right: var(--edge);
   z-index: var(--z-hud);
-  width: clamp(168px, 17vw, 248px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: var(--map-w);
+}
+.mapPanel {
+  position: relative;
+  width: 100%;
   aspect-ratio: 1;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: 16px;
   overflow: hidden;
   background: var(--panel);
+  box-shadow: 0 18px 50px oklch(0 0 0 / 0.45);
+  transition: border-color 500ms var(--ease-out);
+}
+.mapPanel.flying {
+  border-color: var(--brass);
+}
+.mapPanel[hidden] {
+  display: none;
+}
+/* Current position on the globe: fixed at the centre, the Earth turns under it. */
+.globeMe {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--brass);
+  box-shadow: 0 0 0 0 oklch(0.84 0.14 88 / 0.7);
+  animation: pulse 2.2s ease-out infinite;
+  pointer-events: none;
+}
+@keyframes pulse {
+  to {
+    box-shadow: 0 0 0 16px oklch(0.84 0.14 88 / 0);
+  }
+}
+/* "You are here": the map turns underneath, so this always points up. */
+.mapMe {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 1;
+  width: 0;
+  height: 0;
+  margin: -14px 0 0 -8px;
+  border-left: 8px solid transparent;
+  border-right: 8px solid transparent;
+  border-bottom: 20px solid var(--brass);
+  filter: drop-shadow(0 0 8px oklch(0.84 0.14 88 / 0.9));
+  pointer-events: none;
+}
+.mapCaption {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 1;
+  padding: 0.6em 0.9em 1.6em;
+  font: 600 1.15rem/1.2 var(--display);
+  background: linear-gradient(to bottom, oklch(0 0 0 / 0.75), transparent);
+  pointer-events: none;
+}
+.mapCaption:empty {
+  display: none;
 }
 .mapNote {
   position: absolute;
-  top: 8px;
-  left: 8px;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
   z-index: 1;
   padding: 1px 7px;
   font-size: 0.8rem;
@@ -420,6 +487,10 @@ kbd {
   border-radius: 6px;
   cursor: pointer;
 }
+#tuning .keys {
+  margin: 0;
+  color: var(--ink-soft);
+}
 #shuffle:hover {
   background: oklch(1 0 0 / 0.08);
 }
@@ -443,13 +514,17 @@ kbd {
   :root {
     --stop-w: 150px;
   }
-  #map {
-    width: 132px;
+  #maps {
+    --map-w: 130px;
+  }
+  .mapCaption {
+    font-size: 0.9rem;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   #stop.arrive,
+  .globeMe,
   #tuning {
     animation: none;
   }

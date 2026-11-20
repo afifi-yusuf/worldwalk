@@ -23,7 +23,10 @@
     <p id="status" role="status"></p>
     <p id="credit"></p>
 
-    <div id="map"><div id="mapMessage"></div></div>
+    <div id="maps">
+      <div id="globe" class="mapPanel"></div>
+      <div id="map" class="mapPanel"><div id="mapMessage"></div></div>
+    </div>
 
     <nav id="ribbon" aria-label="Route: stops ahead and behind">
       <div class="ticks" aria-hidden="true"></div>
@@ -59,6 +62,7 @@
       <label class="check"><input id="showSeams" type="checkbox" /> Show seams</label>
       <label class="check"><input id="autoRotate" type="checkbox" /> Auto-turn <kbd>Space</kbd></label>
       <button id="shuffle" type="button">Shuffle the route</button>
+      <p class="keys"><kbd>N</kbd> <kbd>P</kbd> turn to the next or previous seam</p>
     </aside>
 
     <div id="cut" aria-hidden="true"></div>

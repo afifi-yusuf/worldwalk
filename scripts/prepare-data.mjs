@@ -70,6 +70,7 @@ if (fs.existsSync(path.join(mapillary, 'panos.csv'))) {
         heading: Number(row.heading),
         place: row.place,
         credit: `${row.creator || 'contributor'} / Mapillary, CC BY-SA`,
+        ...(row.tilt ? { tilt: Number(row.tilt) } : {}),
       },
     });
   }
@@ -101,7 +102,7 @@ await Promise.all(
         }
         if (!fs.existsSync(thumb)) {
           await sharp(pano)
-            .extract({ left: PANO_WIDTH * 0.375, top: PANO_WIDTH * 0.15, width: PANO_WIDTH * 0.25, height: PANO_WIDTH * 0.14 })
+            .extract({ left: Math.round(PANO_WIDTH * 0.375), top: Math.round(PANO_WIDTH * 0.15), width: Math.round(PANO_WIDTH * 0.25), height: Math.round(PANO_WIDTH * 0.14) })
             .resize(240, 134)
             .jpeg({ quality: 75 })
             .toFile(thumb);
