@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>worldwalk</title>
+  </head>
+  <body>
+    <canvas id="view" tabindex="0" aria-label="360° street panorama. Drag, or use the left and right arrow keys, to turn."></canvas>
+    <div class="scrim" aria-hidden="true"></div>
+
+    <header id="title">
+      <p class="wordmark">worldwalk</p>
+      <h1 id="stop"></h1>
+      <p id="meta"></p>
+    </header>
+
+    <section id="intro" aria-label="How it works">
+      <h2>Turn to travel.</h2>
+      <p>Drag the view, or hold <kbd>←</kbd> <kbd>→</kbd>. Keep turning and the street ahead becomes a different place.</p>
+    </section>
+
+    <p id="status" role="status"></p>
+    <p id="credit"></p>
+
+    <div id="map"><div id="mapMessage"></div></div>
+
+    <nav id="ribbon" aria-label="Route: stops ahead and behind">
+      <div class="ticks" aria-hidden="true"></div>
+      <div class="stops"></div>
+      <div class="needle" aria-hidden="true"></div>
+    </nav>
+
+    <button id="tuneToggle" type="button" aria-expanded="false" aria-controls="tuning">Tune <kbd>T</kbd></button>
+
+    <aside id="tuning" aria-label="Blend tuning" hidden>
+      <fieldset class="modes">
+        <legend>Route</legend>
+        <label><input type="radio" name="routeMode" value="matched" /><span>Matched seams</span></label>
+        <label><input type="radio" name="routeMode" value="manifest" checked /><span>Manifest order</span></label>
+      </fieldset>
+      <fieldset class="modes">
+        <legend>Blend</legend>
+        <label><input type="radio" name="blendMode" value="multiband" checked /><span>Multi-band</span></label>
+        <label><input type="radio" name="blendMode" value="fade" /><span>Plain fade</span></label>
+      </fieldset>
+      <label class="slider">
+        <span>Degrees per stop <output id="segmentOut"></output></span>
+        <input id="segment" type="range" min="90" max="360" step="10" value="180" />
+      </label>
+      <label class="slider">
+        <span>Blend width <output id="blendOut"></output></span>
+        <input id="blend" type="range" min="0" max="90" step="1" value="30" />
+      </label>
+      <label class="slider">
+        <span>Seam direction <output id="seamOut"></output></span>
+        <input id="seam" type="range" min="-180" max="180" step="5" value="90" />
+      </label>
+      <label class="check"><input id="showSeams" type="checkbox" /> Show seams</label>
+      <label class="check"><input id="autoRotate" type="checkbox" /> Auto-turn <kbd>Space</kbd></label>
+      <button id="shuffle" type="button">Shuffle the route</button>
+    </aside>
+
+    <div id="cut" aria-hidden="true"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

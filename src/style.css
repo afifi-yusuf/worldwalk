@@ -1,0 +1,461 @@
+:root {
+  --bg: oklch(0.08 0 0);
+  --ink: oklch(0.97 0 0);
+  --ink-soft: oklch(0.97 0 0 / 0.78);
+  --steel: oklch(0.8 0.08 210);
+  --brass: oklch(0.84 0.14 88);
+  --panel: oklch(0.13 0 0 / 0.96);
+  --line: oklch(1 0 0 / 0.18);
+
+  --display: 'Barlow Condensed', 'Arial Narrow', sans-serif;
+  --body: 'Barlow', system-ui, sans-serif;
+
+  --stop-w: clamp(170px, 12.5vw, 280px);
+  --ribbon-h: calc(var(--stop-w) * 0.31 + 42px);
+  --edge: clamp(16px, 2.4vw, 36px);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --z-scrim: 1;
+  --z-hud: 2;
+  --z-panel: 3;
+  --z-cut: 4;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 clamp(15px, 0.55vw + 9px, 21px) / 1.5 var(--body);
+  -webkit-font-smoothing: antialiased;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.3em;
+  padding: 0 0.35em;
+  font: 500 0.85em/1.5 var(--body);
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+/* ---- scene ---------------------------------------------------------------- */
+
+#view {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+  outline: none;
+}
+#view.dragging {
+  cursor: grabbing;
+}
+
+/* Darkens the top-left and the bottom so text holds on bright skies. */
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-scrim);
+  pointer-events: none;
+  background:
+    radial-gradient(120% 90% at 0% 0%, oklch(0 0 0 / 0.55), transparent 55%),
+    linear-gradient(to top, oklch(0 0 0 / 0.8), oklch(0 0 0 / 0.35) 150px, transparent 300px);
+}
+
+/* ---- title ---------------------------------------------------------------- */
+
+#title {
+  position: fixed;
+  top: var(--edge);
+  left: var(--edge);
+  z-index: var(--z-hud);
+  pointer-events: none;
+  text-shadow: 0 1px 14px oklch(0 0 0 / 0.6);
+}
+.wordmark {
+  margin: 0;
+  font: 500 1.35rem/1 var(--display);
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+}
+#stop {
+  margin: 0.18em 0 0;
+  font: 600 clamp(3rem, 6.4vw, 5.5rem) / 0.95 var(--display);
+  letter-spacing: -0.01em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  max-width: min(12ch, 60vw);
+  text-wrap: balance;
+}
+#stop.arrive {
+  animation: arrive 700ms var(--ease-out);
+}
+@keyframes arrive {
+  from {
+    opacity: 0.2;
+    transform: translateY(0.25em);
+    filter: blur(6px);
+  }
+}
+#meta {
+  margin: 0.5em 0 0;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- intro ---------------------------------------------------------------- */
+
+#intro {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--ribbon-h) + 44px);
+  z-index: var(--z-hud);
+  width: min(34rem, calc(100vw - 2 * var(--edge)));
+  transform: translateX(-50%);
+  text-align: center;
+  pointer-events: none;
+  text-shadow: 0 1px 18px oklch(0 0 0 / 0.75);
+  transition:
+    opacity 600ms var(--ease-out),
+    transform 600ms var(--ease-out);
+}
+#intro h2 {
+  margin: 0;
+  font: 600 clamp(2rem, 4vw, 3.25rem) / 1 var(--display);
+  text-wrap: balance;
+}
+#intro p {
+  margin: 0.6em 0 0;
+  font-size: 1.05rem;
+  text-wrap: pretty;
+}
+#intro.gone {
+  opacity: 0;
+  transform: translateX(-50%) translateY(12px);
+}
+
+#status {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: var(--z-hud);
+  margin: 0;
+  transform: translate(-50%, -50%);
+  color: var(--ink-soft);
+  pointer-events: none;
+}
+
+#credit {
+  position: fixed;
+  right: var(--edge);
+  bottom: calc(var(--ribbon-h) + 10px);
+  z-index: var(--z-hud);
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--ink-soft);
+  text-shadow: 0 1px 8px oklch(0 0 0 / 0.8);
+  pointer-events: none;
+}
+
+/* ---- globe ---------------------------------------------------------------- */
+
+#map {
+  position: fixed;
+  top: var(--edge);
+  right: var(--edge);
+  z-index: var(--z-hud);
+  width: clamp(168px, 17vw, 248px);
+  aspect-ratio: 1;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--panel);
+}
+.mapNote {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  padding: 1px 7px;
+  font-size: 0.8rem;
+  color: var(--brass);
+  background: oklch(0 0 0 / 0.7);
+  border-radius: 4px;
+  pointer-events: none;
+}
+#mapMessage {
+  padding: 12px;
+  font-size: 0.85rem;
+}
+#mapMessage:empty {
+  display: none;
+}
+#mapMessage ul {
+  margin: 0.4em 0 0;
+  padding-left: 1.1em;
+}
+#mapMessage code {
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+/* ---- route ribbon --------------------------------------------------------- */
+
+#ribbon {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-hud);
+  height: var(--ribbon-h);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 14%, #000 86%, transparent);
+  mask-image: linear-gradient(to right, transparent, #000 14%, #000 86%, transparent);
+}
+#ribbon .ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 10px;
+  height: 7px;
+  background-image: linear-gradient(to right, var(--ink-soft) 1px, transparent 1px);
+  background-size: var(--tick, 34px) 100%;
+  opacity: 0.55;
+}
+#ribbon .stop {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  width: var(--stop-w);
+  height: calc(var(--stop-w) * 0.31);
+  padding: 0;
+  overflow: hidden;
+  color: var(--ink);
+  background: oklch(0.2 0 0);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+  will-change: transform;
+}
+#ribbon .stop img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.62;
+  transition: opacity 300ms var(--ease-out);
+}
+#ribbon .stop span {
+  position: absolute;
+  left: 7px;
+  bottom: 3px;
+  font: 600 1.25rem/1.2 var(--display);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 6px oklch(0 0 0 / 0.9);
+}
+#ribbon .stop.current {
+  border-color: var(--brass);
+}
+#ribbon .stop.current img,
+#ribbon .stop:hover img,
+#ribbon .stop:focus-visible img {
+  opacity: 1;
+}
+#ribbon .stop:focus-visible,
+#tuneToggle:focus-visible,
+#tuning button:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+/* Fixed mark for where you are looking; the ribbon slides underneath it. */
+#ribbon .needle {
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  bottom: 12px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--brass);
+  box-shadow: 0 0 10px oklch(0.84 0.14 88 / 0.7);
+  pointer-events: none;
+}
+#ribbon .needle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -5px;
+  border: 6px solid transparent;
+  border-top-color: var(--brass);
+}
+
+/* ---- tuning --------------------------------------------------------------- */
+
+#tuneToggle {
+  position: fixed;
+  left: var(--edge);
+  bottom: calc(var(--ribbon-h) + 10px);
+  z-index: var(--z-panel);
+  padding: 5px 10px;
+  font: 500 0.9rem/1.4 var(--body);
+  color: var(--ink-soft);
+  background: oklch(0 0 0 / 0.45);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+#tuneToggle:hover,
+#tuneToggle[aria-expanded='true'] {
+  color: var(--ink);
+  background: var(--panel);
+}
+
+#tuning {
+  position: fixed;
+  left: var(--edge);
+  bottom: calc(var(--ribbon-h) + 54px);
+  z-index: var(--z-panel);
+  width: 18em;
+  padding: 1.1em;
+  display: grid;
+  gap: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  animation: drawer 320ms var(--ease-out);
+}
+#tuning[hidden] {
+  display: none;
+}
+@keyframes drawer {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+#tuning fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+#tuning legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+.modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 6px;
+}
+.modes legend {
+  grid-column: 1 / -1;
+}
+.modes input {
+  position: absolute;
+  opacity: 0;
+}
+.modes span {
+  display: block;
+  padding: 5px 0;
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.modes input:checked + span {
+  color: oklch(0.15 0 0);
+  background: var(--brass);
+  border-color: var(--brass);
+  font-weight: 500;
+}
+.modes input:disabled + span,
+#tuning input:disabled,
+#tuning button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.modes input:focus-visible + span {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.slider {
+  display: grid;
+  gap: 4px;
+}
+.slider span {
+  display: flex;
+  justify-content: space-between;
+}
+.slider output {
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+#tuning input[type='range'] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--brass);
+}
+.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.check input {
+  accent-color: var(--brass);
+}
+.check kbd {
+  margin-left: auto;
+}
+#shuffle {
+  padding: 7px 10px;
+  font: inherit;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+#shuffle:hover {
+  background: oklch(1 0 0 / 0.08);
+}
+
+/* ---- cut (used for jumps too far to turn through) ------------------------- */
+
+#cut {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-cut);
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 260ms ease;
+}
+#cut.on {
+  opacity: 1;
+}
+
+@media (max-width: 640px) {
+  :root {
+    --stop-w: 150px;
+  }
+  #map {
+    width: 132px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #stop.arrive,
+  #tuning {
+    animation: none;
+  }
+  #intro,
+  #cut,
+  #ribbon .stop img {
+    transition-duration: 1ms;
+  }
+}

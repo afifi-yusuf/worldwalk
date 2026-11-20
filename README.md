@@ -8,6 +8,18 @@ Instead of navigating through geographically connected panoramas, we want to con
 
 The long-term goal is to build a graph of panoramas connected through visual similarity, allowing us to find paths between arbitrary starting and ending locations.
 
+## Running the Viewer Prototype
+
+1. Unzip the `panorama_subset` dataset into `data/` so that `data/panorama_subset/manifest.csv` exists.
+2. `npm install`
+3. `npm run prepare-data` builds 4096×2048 copies and thumbnails into `public/panos/`.
+4. `npm run build-route` searches every pair of panoramas for the headings at which they agree best and writes the matched route to `public/route.json`.
+5. `npm run dev` and open the printed URL.
+
+Rotation is unwrapped: every N degrees of turning shows the next panorama in the sequence, and the seam between two panoramas sits at a fixed heading with an adjustable blend band. With a matched route, each seam joins the two headings that `build-route` found for that pair, so every stop has its own rotation and seams are unevenly spaced; without one (or with "Manifest order" selected in the tuning drawer) the sequence is the manifest order with evenly spaced seams. The route ribbon along the bottom slides as you turn; click a stop to turn to it. Press `T` for the tuning drawer (blend mode, degrees per stop, blend width, seam direction, seam overlay) and `Space` for auto-turn. Blending defaults to a multi-band blend computed in the shader from the texture mip chain, with a plain fade available for comparison.
+
+The Mapbox globe is optional. It turns on when `secrets.env` contains `VITE_MAPBOX_TOKEN=...`. Positions come from `data/panorama_subset/positions.csv` (`panorama_id,lat,lon,heading`) when `prepare-data` runs; until that file exists, `prepare-data` assigns made-up positions spread over a few world cities and the globe is labelled "Placeholder positions".
+
 ## Current Progress
 
 I have started experimenting with the **Mapillary Metropolis dataset**, which contains 360° equirectangular panoramas (8000 × 4000 pixels), as well as the original directional camera images (front, back, left, and right).

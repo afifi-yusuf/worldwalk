@@ -1,0 +1,9 @@
+data/
+.DS_Store
+node_modules/
+dist/
+public/panos/
+public/panos.json
+secrets.env
+.env.local
+public/route.json
