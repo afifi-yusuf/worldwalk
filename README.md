@@ -1,5 +1,9 @@
 # worldwalk
 
+## Notes from TA after first check-in
+
+We can try other embeddings than DinoV2, like dinoV3, and potentially using SAM. Also using patches from dinoV2, v3 might help to find better regions to match. TA liked the idea and said it was cool.
+
 ## Project Overview
 
 Our goal is to create an interactive 360° panorama viewer that allows users to travel between geographically distant locations by continuously rotating their view.
