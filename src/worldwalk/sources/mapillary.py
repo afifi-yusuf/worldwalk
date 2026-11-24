@@ -15,6 +15,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import httpx
 from tqdm import tqdm
 
 from .. import config
@@ -96,10 +97,14 @@ def _search_cell(client, tok: str, cell, limit: int, depth: int, max_depth: int,
         "is_pano": "true",
         "limit": limit,
     }
-    r = get_with_retry(client, API, params=params)
-    if r.status_code == 401 or r.status_code == 403:
+    try:
+        r = get_with_retry(client, API, params=params)
+    except httpx.HTTPStatusError:
+        # Mapillary answers 5xx when a cell holds too much data: split it like a saturated one.
+        r = None
+    if r is not None and r.status_code in (401, 403):
         raise SystemExit(f"Mapillary rejected the token (HTTP {r.status_code}): {r.text[:200]}")
-    data = r.json().get("data", []) if r.status_code == 200 else None
+    data = r.json().get("data", []) if r is not None and r.status_code == 200 else None
     saturated = data is None or len(data) >= limit
     if data:
         for d in data:
