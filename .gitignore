@@ -1,3 +1,8 @@
 __pycache__/
+blend_gallery_output/
 blend_output/
+mapillary_retrieval_output/
+mapillary_blend_gallery_output/
+mapillary_local_retrieval_output/
 retrieval_output/
+downloaded_panos/

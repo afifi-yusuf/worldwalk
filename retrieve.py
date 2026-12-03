@@ -21,6 +21,10 @@ MODEL_REPO = "facebookresearch/dinov2:7764ea0f912e53c92e82eb78a2a1631e92725fc8"
 INPUT_SIZE = 224
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
+EMBEDDING_DIM = 384
+STORE_FORMAT_VERSION = 1
+STORE_FILENAME = "embedding_store.pt"
+CHECKPOINT_VIEWS = 100
 PREPROCESS = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(MEAN, STD),
@@ -81,52 +85,167 @@ def image_tensor(path):
     return PREPROCESS(image)
 
 
-def get_embeddings(views, output, batch_size):
-    metadata = []
-    for view in views:
-        info = view.path.stat()
-        metadata.append({
-            "panorama_id": view.panorama_id,
-            "camera": view.camera,
-            "path": view.relative_path,
-            "source": str(view.path),
-            "size": info.st_size,
-            "modified_ns": info.st_mtime_ns,
-        })
-    cache_info = {
+def embedding_configuration():
+    return {
         "model": MODEL,
         "model_repo": MODEL_REPO,
         "input_size": INPUT_SIZE,
         "preprocessing": "exif-rgb-bicubic-mean-pad-imagenet-v1",
-        "views": metadata,
+        "embedding_dim": EMBEDDING_DIM,
     }
-    cache_key = hashlib.sha256(json.dumps(cache_info, sort_keys=True).encode()).hexdigest()
-    cache = output / f"embeddings-{cache_key[:16]}.pt"
-    if cache.is_file():
-        print(f"Using cached embeddings from {cache}", flush=True)
-        return torch.load(cache, map_location="cpu", weights_only=True)["embeddings"]
+
+
+def view_cache_record(view):
+    info = view.path.stat()
+    metadata = {
+        "panorama_id": view.panorama_id,
+        "camera": view.camera,
+        "path": view.relative_path,
+        "size": info.st_size,
+        "modified_ns": info.st_mtime_ns,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(metadata, sort_keys=True).encode()
+    ).hexdigest()
+    return {**metadata, "fingerprint": fingerprint}
+
+
+def empty_embedding_store():
+    return [], torch.empty((0, EMBEDDING_DIM), dtype=torch.float32)
+
+
+def load_embedding_store(path):
+    if not path.is_file():
+        return empty_embedding_store()
+
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        records = payload["records"]
+        embeddings = payload["embeddings"]
+        if payload.get("format_version") != STORE_FORMAT_VERSION:
+            raise ValueError("unsupported store format")
+        if payload.get("configuration") != embedding_configuration():
+            raise ValueError("model or preprocessing configuration changed")
+        if not isinstance(records, list) or not isinstance(embeddings, torch.Tensor):
+            raise ValueError("invalid records or embedding tensor")
+        if embeddings.ndim != 2 or embeddings.shape != (
+            len(records),
+            EMBEDDING_DIM,
+        ):
+            raise ValueError("record and embedding dimensions do not agree")
+        fingerprints = [record.get("fingerprint") for record in records]
+        if None in fingerprints or len(set(fingerprints)) != len(fingerprints):
+            raise ValueError("missing or repeated view fingerprints")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        print(
+            f"Ignoring incompatible embedding store {path}: {error}",
+            flush=True,
+        )
+        return empty_embedding_store()
+
+    return records, embeddings.to(dtype=torch.float32)
+
+
+def save_embedding_store(path, records, embeddings):
+    with NamedTemporaryFile(dir=path.parent, suffix=".pt", delete=False) as file:
+        temporary = Path(file.name)
+    try:
+        torch.save(
+            {
+                "format_version": STORE_FORMAT_VERSION,
+                "configuration": embedding_configuration(),
+                "records": records,
+                "embeddings": embeddings.contiguous(),
+            },
+            temporary,
+        )
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def get_embeddings(views, output, batch_size):
+    if not views:
+        raise ValueError("Cannot embed an empty view collection")
+
+    output.mkdir(parents=True, exist_ok=True)
+    store_path = output / STORE_FILENAME
+    store_records, store_embeddings = load_embedding_store(store_path)
+    store_index = {
+        record["fingerprint"]: index
+        for index, record in enumerate(store_records)
+    }
+
+    current_records = [view_cache_record(view) for view in views]
+    ordered_embeddings = [None] * len(views)
+    missing = []
+    for index, (view, record) in enumerate(zip(views, current_records)):
+        stored_index = store_index.get(record["fingerprint"])
+        if stored_index is None:
+            missing.append((index, view, record))
+        else:
+            ordered_embeddings[index] = store_embeddings[stored_index]
+
+    reused = len(views) - len(missing)
+    print(
+        f"Embedding store: reused {reused}/{len(views)} views; "
+        f"{len(missing)} need inference.",
+        flush=True,
+    )
+    if not missing:
+        return torch.stack(ordered_embeddings)
 
     model = torch.hub.load(MODEL_REPO, MODEL, trust_repo=True, skip_validation=True)
     model = model.to(device="cpu", dtype=torch.float32).eval()
-    batches = []
+    pending_records = []
+    pending_embeddings = []
+    pending_count = 0
     start = perf_counter()
+
+    def checkpoint():
+        nonlocal store_embeddings, pending_records, pending_embeddings, pending_count
+        if not pending_records:
+            return
+        new_embeddings = torch.cat(pending_embeddings)
+        store_records.extend(pending_records)
+        store_embeddings = torch.cat((store_embeddings, new_embeddings), dim=0)
+        save_embedding_store(store_path, store_records, store_embeddings)
+        print(
+            f"Checkpointed {len(store_records)} embeddings to {store_path}",
+            flush=True,
+        )
+        pending_records = []
+        pending_embeddings = []
+        pending_count = 0
+
     with torch.inference_mode():
-        for offset in range(0, len(views), batch_size):
-            batch = views[offset:offset + batch_size]
-            inputs = torch.stack([image_tensor(view.path) for view in batch])
-            batches.append(torch.nn.functional.normalize(model(inputs), dim=1))
-            done = offset + len(batch)
-            print(f"Embedded {done}/{len(views)} views in {perf_counter() - start:.1f}s", flush=True)
-    embeddings = torch.cat(batches)
-    with NamedTemporaryFile(dir=output, suffix=".pt", delete=False) as file:
-        temp_path = Path(file.name)
-    try:
-        torch.save({**cache_info, "embeddings": embeddings}, temp_path)
-        temp_path.replace(cache)
-    finally:
-        temp_path.unlink(missing_ok=True)
-    print(f"Saved embeddings to {cache}", flush=True)
-    return embeddings
+        for offset in range(0, len(missing), batch_size):
+            batch_items = missing[offset:offset + batch_size]
+            inputs = torch.stack(
+                [image_tensor(view.path) for _, view, _ in batch_items]
+            )
+            batch_embeddings = torch.nn.functional.normalize(
+                model(inputs),
+                dim=1,
+            ).cpu()
+            for row, (view_index, _, _) in enumerate(batch_items):
+                ordered_embeddings[view_index] = batch_embeddings[row]
+            pending_records.extend(record for _, _, record in batch_items)
+            pending_embeddings.append(batch_embeddings)
+            pending_count += len(batch_items)
+
+            done = offset + len(batch_items)
+            print(
+                f"Embedded {done}/{len(missing)} missing views "
+                f"({reused + done}/{len(views)} available) in "
+                f"{perf_counter() - start:.1f}s",
+                flush=True,
+            )
+            if pending_count >= CHECKPOINT_VIEWS:
+                checkpoint()
+
+    checkpoint()
+    return torch.stack(ordered_embeddings)
 
 
 def find_matches(views, embeddings, top_k):
