@@ -1,70 +1,50 @@
-// Downloads 360° street panoramas from Mapillary for a set of cities.
+// Downloads 360° street panoramas from Mapillary around famous landmarks.
 //
-//   node scripts/download-mapillary.mjs --discover          find candidates only (no image downloads)
-//   node scripts/download-mapillary.mjs                     download what discovery selected
-//   options: --cities 12   --per-city 100
+//   node scripts/download-mapillary.mjs --discover   find candidates only (no image downloads)
+//   node scripts/download-mapillary.mjs --discover --retry-empty   search wider where nothing was found
+//   node scripts/download-mapillary.mjs              download what discovery selected
+//   node scripts/download-mapillary.mjs --backfill   fetch the camera rotation for rows that lack it
+//   options: --per-landmark 24
 //
 // Needs MAPILLARY_TOKEN in secrets.env. Images are CC BY-SA 4.0 and must be
 // credited to Mapillary and the contributor; the creator's username is kept
 // in panos.csv for that.
 //
-// Discovery samples small boxes around each city centre and keeps panoramas
-// that are full resolution, at least MIN_SPACING_M apart, and at most
-// MAX_PER_SEQUENCE from any one capture run, so a city is covered by many
-// different streets instead of one drive.
+// Discovery searches a few hundred metres around each landmark in
+// scripts/landmarks.mjs and keeps the closest panoramas that are full
+// resolution, at least MIN_SPACING_M apart, and at most MAX_PER_SEQUENCE from
+// any one capture run.
+//
+// Downloading adds to what is already there: rows already in panos.csv stay.
 //
 // Output: data/mapillary/<city>/<id>.jpg and data/mapillary/panos.csv
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LANDMARKS } from './landmarks.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'data', 'mapillary');
-const candidatesFile = path.join(outDir, 'candidates.json');
+const candidatesFile = path.join(outDir, 'landmarks.json');
+const csvFile = path.join(outDir, 'panos.csv');
+const COLUMNS = ['panorama_id', 'file', 'lat', 'lon', 'heading', 'place', 'captured', 'creator', 'sequence', 'tilt', 'landmark', 'rx', 'ry', 'rz'];
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
   return i === -1 ? fallback : Number(process.argv[i + 1]);
 };
-const CITY_COUNT = arg('cities', 12);
-const PER_CITY = arg('per-city', 100);
-const SPARE = 1.15; // extra candidates per city in case some downloads fail
+const PER_LANDMARK = arg('per-landmark', 24);
 const MIN_WIDTH = 4096;
 const MIN_YEAR = 2017;
-const MIN_SPACING_M = 80;
+const MIN_SPACING_M = 30;
 const MAX_PER_SEQUENCE = 3;
-const BOX_DEG = 0.004; // about 400 m
-const REACH_DEG = 0.045; // sample within about 5 km of the centre
-const MAX_QUERIES = 90; // per city; a dense area can take 5-20 s per query
-
-// [name, latitude, longitude] of a central, well-travelled point.
-const CITIES = [
-  ['Paris', 48.8566, 2.3522],
-  ['Amsterdam', 52.3676, 4.9041],
-  ['London', 51.5072, -0.1276],
-  ['Berlin', 52.52, 13.405],
-  ['Stockholm', 59.3293, 18.0686],
-  ['Barcelona', 41.3851, 2.1734],
-  ['Rome', 41.9028, 12.4964],
-  ['Lisbon', 38.7223, -9.1393],
-  ['Istanbul', 41.0082, 28.9784],
-  ['Tokyo', 35.6595, 139.7006],
-  ['Seoul', 37.5665, 126.978],
-  ['Bangkok', 13.7563, 100.5018],
-  ['Singapore', 1.2903, 103.8519],
-  ['Mumbai', 19.076, 72.8777],
-  ['Sydney', -33.8688, 151.2093],
-  ['Melbourne', -37.8136, 144.9631],
-  ['San Francisco', 37.7749, -122.4194],
-  ['New York', 40.7484, -73.9857],
-  ['Vancouver', 49.2827, -123.1207],
-  ['Mexico City', 19.4326, -99.1332],
-  ['São Paulo', -23.5505, -46.6333],
-  ['Buenos Aires', -34.6037, -58.3816],
-  ['Cape Town', -33.9249, 18.4241],
-  ['Nairobi', -1.2921, 36.8219],
-];
+const CELL_DEG = 0.002; // about 200 m
+// Cells per side, centred on the landmark. --retry-empty looks further out
+// around the landmarks that had nothing nearby.
+const RETRY_EMPTY = process.argv.includes('--retry-empty');
+const GRID = RETRY_EMPTY ? 9 : 3;
+const PARALLEL_QUERIES = 24;
 
 const secrets = Object.fromEntries(
   fs.readFileSync(path.join(root, 'secrets.env'), 'utf8')
@@ -125,92 +105,116 @@ function tiltDegrees(rotation) {
   return Number(((Math.acos(Math.max(-1, Math.min(1, -upY))) * 180) / Math.PI).toFixed(1));
 }
 
-async function discoverCity([name, lat, lon], wanted) {
-  let seed = [...name].reduce((sum, ch) => sum * 31 + ch.charCodeAt(0), 7) >>> 0;
-  const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) + 0.5) / 4294967296;
+async function discoverLandmark([city, landmark, lat, lon]) {
+  const widen = 1 / Math.cos((lat * Math.PI) / 180);
+  const found = new Map();
+  let errors = 0;
+  const cells = [];
+  for (let i = 0; i < GRID; i++) for (let j = 0; j < GRID; j++) cells.push([i - GRID / 2, j - GRID / 2]);
+  await Promise.all(
+    cells.map(async ([i, j]) => {
+      const south = lat + i * CELL_DEG;
+      const west = lon + j * CELL_DEG * widen;
+      let result = null;
+      // Mapillary fails on boxes that hold too much; a smaller one at the same corner usually works.
+      for (const [scale, limit] of [[1, 100], [0.5, 50], [0.25, 25]]) {
+        const bbox = [west, south, west + CELL_DEG * widen * scale, south + CELL_DEG * scale].map((v) => v.toFixed(6)).join(',');
+        result = await slot(() => api(`https://graph.mapillary.com/images?fields=${FIELDS}&is_pano=true&limit=${limit}&bbox=${bbox}`, 2));
+        if (!result.error) break;
+      }
+      if (result.error) return void errors++;
+      for (const image of result.data) found.set(image.id, image);
+    })
+  );
 
-  const kept = [];
-  const seen = new Set();
-  const perSequence = new Map();
-  let queries = 0, errors = 0;
-
-  const stream = async () => {
-  while (kept.length < wanted && queries < MAX_QUERIES) {
-    queries++;
-    // Boxes cluster towards the centre, where coverage is densest.
-    const south = lat + (random() + random() - 1) * REACH_DEG;
-    const west = lon + ((random() + random() - 1) * REACH_DEG) / Math.cos((lat * Math.PI) / 180);
-    let result = null;
-    for (const [size, limit] of [[BOX_DEG, 100], [BOX_DEG / 2, 50], [BOX_DEG / 4, 25]]) {
-      const bbox = [west, south, west + size, south + size].map((v) => v.toFixed(6)).join(',');
-      result = await api(`https://graph.mapillary.com/images?fields=${FIELDS}&is_pano=true&limit=${limit}&bbox=${bbox}`, 2);
-      if (!result.error) break;
-    }
-    if (result.error) {
-      errors++;
-      continue;
-    }
-    // Take images in a shuffled order so one sequence does not fill the quota.
-    const images = result.data.map((image) => [random(), image]).sort((a, b) => a[0] - b[0]).map(([, image]) => image);
-    for (const image of images) {
-      if (seen.has(image.id)) continue;
-      seen.add(image.id);
-      const point = (image.computed_geometry ?? image.geometry)?.coordinates;
-      const heading = image.computed_compass_angle ?? image.compass_angle;
-      if (!point || heading === undefined) continue;
-      if (image.width < MIN_WIDTH || Math.abs(image.width - 2 * image.height) > 4) continue;
-      if (new Date(image.captured_at).getUTCFullYear() < MIN_YEAR) continue;
-      if ((perSequence.get(image.sequence) ?? 0) >= MAX_PER_SEQUENCE) continue;
-      if (kept.some((k) => metres(k.lat, k.lon, point[1], point[0]) < MIN_SPACING_M)) continue;
-      perSequence.set(image.sequence, (perSequence.get(image.sequence) ?? 0) + 1);
-      kept.push({
-        id: image.id,
-        lat: point[1],
-        lon: point[0],
-        heading: Number(heading.toFixed(1)),
-        captured: new Date(image.captured_at).toISOString().slice(0, 10),
-        sequence: image.sequence,
-        creator: image.creator?.username ?? '',
-        width: image.width,
-        tilt: tiltDegrees(image.computed_rotation),
-      });
-      if (kept.length >= wanted) break;
-    }
-    if (queries % 10 === 0) console.log(`  ${name}: ${kept.length}/${wanted} after ${queries} queries`);
+  const usable = [];
+  for (const image of found.values()) {
+    const point = (image.computed_geometry ?? image.geometry)?.coordinates;
+    const heading = image.computed_compass_angle ?? image.compass_angle;
+    if (!point || heading === undefined) continue;
+    if (image.width < MIN_WIDTH || Math.abs(image.width - 2 * image.height) > 4) continue;
+    if (new Date(image.captured_at).getUTCFullYear() < MIN_YEAR) continue;
+    usable.push({ image, point, heading, away: metres(lat, lon, point[1], point[0]) });
   }
-  };
-  await Promise.all([stream(), stream(), stream()]);
-  kept.length = Math.min(kept.length, wanted);
-  console.log(`${name.padEnd(14)} ${String(kept.length).padStart(4)} panoramas from ${perSequence.size} sequences (${queries} queries, ${errors} failed)`);
-  return { name, images: kept };
+  // Closest to the landmark first.
+  usable.sort((a, b) => a.away - b.away);
+  const kept = [];
+  const perSequence = new Map();
+  for (const { image, point, heading } of usable) {
+    if (kept.length >= PER_LANDMARK) break;
+    if ((perSequence.get(image.sequence) ?? 0) >= MAX_PER_SEQUENCE) continue;
+    if (kept.some((k) => metres(k.lat, k.lon, point[1], point[0]) < MIN_SPACING_M)) continue;
+    perSequence.set(image.sequence, (perSequence.get(image.sequence) ?? 0) + 1);
+    kept.push({
+      id: image.id,
+      lat: point[1],
+      lon: point[0],
+      heading: Number(heading.toFixed(1)),
+      captured: new Date(image.captured_at).toISOString().slice(0, 10),
+      sequence: image.sequence,
+      creator: image.creator?.username ?? '',
+      tilt: tiltDegrees(image.computed_rotation),
+      rotation: image.computed_rotation ?? null,
+    });
+  }
+  console.log(`${`${city}: ${landmark}`.padEnd(44)} ${String(kept.length).padStart(3)} kept of ${usable.length} usable${errors ? ` (${errors} of ${cells.length} boxes failed)` : ''}`);
+  return { city, landmark, lat, lon, images: kept };
+}
+
+// At most PARALLEL_QUERIES searches in flight at once.
+let running = 0;
+const waiting = [];
+async function slot(task) {
+  if (running >= PARALLEL_QUERIES) await new Promise((resolve) => waiting.push(resolve));
+  running++;
+  try {
+    return await task();
+  } finally {
+    running--;
+    waiting.shift()?.();
+  }
 }
 
 async function discover() {
-  const wanted = Math.ceil(PER_CITY * SPARE);
-  const results = [];
-  // Every city at once: the queries are slow but independent.
-  await Promise.all(CITIES.map(async (city) => results.push(await discoverCity(city, wanted))));
-  // Keep the cities with the most usable panoramas, in the listed order.
-  const chosen = new Set(
-    [...results].sort((a, b) => Math.min(b.images.length, PER_CITY) - Math.min(a.images.length, PER_CITY)).slice(0, CITY_COUNT).map((r) => r.name)
-  );
-  const cities = CITIES.map(([name]) => results.find((r) => r.name === name)).filter((r) => chosen.has(r.name));
+  const before = RETRY_EMPTY && fs.existsSync(candidatesFile) ? JSON.parse(fs.readFileSync(candidatesFile, 'utf8')).landmarks : [];
+  const found = new Map(before.filter((l) => l.images.length).map((l) => [`${l.city}|${l.landmark}`, l]));
+  const landmarks = await Promise.all(LANDMARKS.map((l) => found.get(`${l[0]}|${l[1]}`) ?? discoverLandmark(l)));
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(candidatesFile, JSON.stringify({ perCity: PER_CITY, cities }, null, 1));
-  const total = cities.reduce((sum, c) => sum + Math.min(c.images.length, PER_CITY), 0);
-  console.log(`\nChosen: ${cities.map((c) => `${c.name} (${Math.min(c.images.length, PER_CITY)})`).join(', ')}`);
-  console.log(`Total ${total} panoramas. Run without --discover to download them.`);
+  fs.writeFileSync(candidatesFile, JSON.stringify({ landmarks }, null, 1));
+  const total = landmarks.reduce((sum, l) => sum + l.images.length, 0);
+  const empty = landmarks.filter((l) => !l.images.length).map((l) => `${l.city}: ${l.landmark}`);
+  console.log(`\n${total} panoramas around ${landmarks.length - empty.length} landmarks in ${new Set(landmarks.filter((l) => l.images.length).map((l) => l.city)).size} cities.`);
+  if (empty.length) console.log(`Nothing found for: ${empty.join('; ')}`);
+  console.log('Run without --discover to download them.');
+}
+
+// ---- panos.csv -------------------------------------------------------------
+
+function readRows() {
+  if (!fs.existsSync(csvFile)) return [];
+  const [header, ...lines] = fs.readFileSync(csvFile, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+  const cols = header.split(',');
+  return lines.map((line) => {
+    const cells = line.split(',');
+    return Object.fromEntries(cols.map((c, i) => [c, cells[i] ?? '']));
+  });
+}
+
+function writeRows(rows) {
+  const text = [COLUMNS.join(','), ...rows.map((row) => COLUMNS.map((c) => String(row[c] ?? '').replace(/,/g, ' ')).join(','))].join('\n') + '\n';
+  fs.writeFileSync(csvFile + '.part', text);
+  fs.renameSync(csvFile + '.part', csvFile);
 }
 
 // ---- download --------------------------------------------------------------
 
-async function downloadOne(image, file) {
+async function downloadOne(id, file) {
   if (fs.existsSync(file) && fs.statSync(file).size > 100_000) return true;
-  const info = await api(`https://graph.mapillary.com/${image.id}?fields=thumb_original_url`);
+  const info = await api(`https://graph.mapillary.com/${id}?fields=thumb_original_url`);
   if (!info.thumb_original_url) return false;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const response = await fetch(info.thumb_original_url); // signed CDN link, no token needed
+      const response = await fetch(info.thumb_original_url, { signal: AbortSignal.timeout(120_000) }); // signed CDN link, no token needed
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const bytes = Buffer.from(await response.arrayBuffer());
       if (bytes.length < 100_000) throw new Error('too small');
@@ -224,43 +228,61 @@ async function downloadOne(image, file) {
   return false;
 }
 
+async function pool(items, size, worker) {
+  let next = 0, done = 0;
+  await Promise.all(
+    Array.from({ length: size }, async () => {
+      for (let i = next++; i < items.length; i = next++) {
+        await worker(items[i]);
+        if (++done % 25 === 0 || done === items.length) console.log(`${done}/${items.length}`);
+      }
+    })
+  );
+}
+
 async function download() {
   if (!fs.existsSync(candidatesFile)) {
     console.error('Run with --discover first.');
     process.exit(1);
   }
-  const { cities, perCity } = JSON.parse(fs.readFileSync(candidatesFile, 'utf8'));
-  const rows = [];
-  let bytes = 0;
-  for (const city of cities) {
-    const dir = path.join(outDir, slug(city.name));
-    fs.mkdirSync(dir, { recursive: true });
-    const done = [];
-    const queue = [...city.images];
-    await Promise.all(
-      Array.from({ length: 6 }, async () => {
-        for (let image = queue.shift(); image && done.length < perCity; image = queue.shift()) {
-          const file = path.join(dir, `${image.id}.jpg`);
-          if ((await downloadOne(image, file)) && done.length < perCity) {
-            done.push(image);
-            bytes += fs.statSync(file).size;
-            process.stdout.write(`\r${city.name}: ${done.length}/${perCity}   `);
-          }
-        }
-      })
-    );
-    console.log(`\r${city.name}: ${done.length} panoramas          `);
-    for (const image of done) {
-      rows.push(
-        [`m${image.id}`, `${slug(city.name)}/${image.id}.jpg`, image.lat, image.lon, image.heading, city.name, image.captured, image.creator, image.sequence, image.tilt ?? ''].join(',')
-      );
+  const { landmarks } = JSON.parse(fs.readFileSync(candidatesFile, 'utf8'));
+  const rows = readRows();
+  const have = new Set(rows.map((row) => row.panorama_id));
+  const todo = [];
+  for (const { city, landmark, images } of landmarks) {
+    for (const image of images) {
+      if (have.has(`m${image.id}`)) continue;
+      have.add(`m${image.id}`);
+      todo.push({ city, landmark, image });
     }
   }
-  fs.writeFileSync(
-    path.join(outDir, 'panos.csv'),
-    ['panorama_id,file,lat,lon,heading,place,captured,creator,sequence,tilt', ...rows].join('\n') + '\n'
-  );
-  console.log(`\n${rows.length} panoramas, ${(bytes / 1e9).toFixed(2)} GB, listed in data/mapillary/panos.csv`);
+  console.log(`${todo.length} panoramas to download (${rows.length} already listed)`);
+  let failed = 0;
+  await pool(todo, 8, async ({ city, landmark, image }) => {
+    const file = `${slug(city)}/${image.id}.jpg`;
+    fs.mkdirSync(path.join(outDir, slug(city)), { recursive: true });
+    if (!(await downloadOne(image.id, path.join(outDir, file)))) return void failed++;
+    const [rx, ry, rz] = image.rotation ?? ['', '', ''];
+    rows.push({ panorama_id: `m${image.id}`, file, lat: image.lat, lon: image.lon, heading: image.heading, place: city, captured: image.captured, creator: image.creator, sequence: image.sequence, tilt: image.tilt, landmark, rx, ry, rz });
+    if (rows.length % 100 === 0) writeRows(rows); // so an interrupted run keeps its progress
+  });
+  writeRows(rows);
+  console.log(`\n${rows.length} panoramas listed in data/mapillary/panos.csv${failed ? `; ${failed} downloads failed, run again to retry` : ''}`);
 }
 
-await (process.argv.includes('--discover') ? discover() : download());
+// Rows written before the rotation was kept only have the tilt angle.
+async function backfill() {
+  const rows = readRows();
+  const todo = rows.filter((row) => row.rx === undefined || row.rx === '');
+  console.log(`${todo.length} rows without a rotation`);
+  let missing = 0;
+  await pool(todo, 12, async (row) => {
+    const info = await api(`https://graph.mapillary.com/${row.panorama_id.slice(1)}?fields=computed_rotation`);
+    if (!info.computed_rotation) return void missing++;
+    [row.rx, row.ry, row.rz] = info.computed_rotation;
+  });
+  writeRows(rows);
+  console.log(`Done; Mapillary has no rotation for ${missing}.`);
+}
+
+await (process.argv.includes('--discover') ? discover() : process.argv.includes('--backfill') ? backfill() : download());

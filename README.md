@@ -8,18 +8,27 @@ Instead of navigating through geographically connected panoramas, we want to con
 
 The long-term goal is to build a graph of panoramas connected through visual similarity, allowing us to find paths between arbitrary starting and ending locations.
 
-## Running the Viewer Prototype
+## Running the Viewer
 
-1. Unzip the `panorama_subset` dataset into `data/` so that `data/panorama_subset/manifest.csv` exists.
-2. `npm install`
-   - Optional: `node scripts/download-mapillary.mjs --discover` then `node scripts/download-mapillary.mjs` adds 360° panoramas from other cities (needs `MAPILLARY_TOKEN` in `secrets.env`; about 3 GB for 12 cities x 100). These come with real positions, compass headings and contributor credits.
-3. `npm run prepare-data` builds 4096×2048 copies and thumbnails into `public/panos/`.
-4. `npm run build-route` searches every pair of panoramas for the headings at which they agree best and writes the matched route to `public/route.json`.
-5. `npm run dev` and open the printed URL.
+1. `npm install`
+2. Get the panoramas, one of:
+   - `node scripts/share-data.mjs pull` downloads everything the viewer needs from our Cloudflare R2 bucket: the upright 4096 px panoramas, thumbnails, `graph.json` and the CLIP data (about 4.4 GB). No account or token needed, and you can skip straight to step 6. Add `--originals` for the full-size originals of the first 1,200 panoramas instead. `push` uploads; it needs `wrangler login` on the account that owns the bucket and refuses to take the bucket past 9 GB (the free tier is 10).
+   - `node scripts/download-mapillary.mjs --discover` then `node scripts/download-mapillary.mjs` collects 360° panoramas within a few hundred metres of the landmarks listed in `scripts/landmarks.mjs` (needs `MAPILLARY_TOKEN` in `secrets.env`; about 2,800 panoramas and 8 GB for roughly 160 landmarks in 59 cities). Each comes with a position, compass heading, camera rotation, landmark and contributor credit. Downloads add to what is already there.
+3. `npm run prepare-data` builds upright 4096×2048 copies and thumbnails into `public/panos/`. Panoramas from tilted cameras are re-projected level using Mapillary's reconstructed camera rotation; ones tilted more than 25° are skipped.
+4. `npm run embed` runs CLIP (ViT-B/32, on the CPU, about 350 MB fetched from Hugging Face the first time) over 12 perspective views of every panorama. It stores an embedding per view and an appeal score: how much more a view resembles phrases such as "a famous landmark" than phrases such as "the roof of a car". The phrases are at the top of `scripts/embed.mjs`.
+5. `npm run build-graph` chooses the panoramas (not black, dark or blurred; appealing; at most 70 per city) and, for every pair in different cities, finds the two headings at which they join best. A seam is scored on pixels (difference inside the strip the blend covers) plus content (CLIP dissimilarity of the two views at the seam). Each panorama keeps its best seam to every other city. The result is `public/graph.json`.
+6. `npm run dev` and open the printed URL.
 
-Rotation is unwrapped: every N degrees of turning shows the next panorama in the sequence, and the seam between two panoramas sits at a fixed heading with an adjustable blend band. With a matched route, each seam joins the two headings that `build-route` found for that pair, so every stop has its own rotation and seams are unevenly spaced; without one (or with "Manifest order" selected in the tuning drawer) the sequence is the manifest order with evenly spaced seams. The route ribbon along the bottom slides as you turn; click a stop to turn to it. `build-route` leaves out panoramas that are tilted more than 8°, partly black or dark, and never joins two that are under 0.5 km apart. Press `N` / `P` to turn straight to the next or previous seam when reviewing. Press `T` for the tuning drawer (blend mode, degrees per stop, blend width, seam direction, seam overlay) and `Space` for auto-turn. Blending defaults to a multi-band blend computed in the shader from the texture mip chain, with a plain fade available for comparison.
+### What you see
 
-The Mapbox map is optional. It sits low over the current place in 3D, turned the way you are looking, and flies along the great circle to the next place as a seam crosses the view. It turns on when `secrets.env` contains `VITE_MAPBOX_TOKEN=...`. Positions come from `data/panorama_subset/positions.csv` (`panorama_id,lat,lon,heading`) when `prepare-data` runs; until that file exists, `prepare-data` assigns made-up positions spread over a few world cities and the globe is labelled "Placeholder positions".
+- **Planner.** Pick a start and a destination from the list or by clicking cities on the globe. The route is planned in the browser the moment both are chosen (`src/journey.js`): the cheapest chain of seams with a number of stops that grows with the distance, paying for seam cost, dull stops, wandering off the direct line, and long waits inside a stop. "Another route" plans again with the costs shaken; "Surprise me" picks the cities. `?from=Paris&to=Kyoto` in the address opens straight into a trip.
+- **Journey.** Rotation is unwrapped: keep turning right and each seam carries you to the next stop. The chip above the itinerary says how many degrees are left and where they lead. The title shows the landmark, the city, the local time, the time difference from where you started and the distance so far.
+- **Seams.** Blending is multi-band, computed in the shader from the texture mip chain. When both panoramas of a seam have loaded, `src/seam.js` bends the cut along the path where the two differ least (a dynamic-programming seam within ±18° of the planned heading) and matches their colour near the join.
+- **Maps** (optional, need `VITE_MAPBOX_TOKEN=...` in `secrets.env`). The globe shows the planned route, the part flown and a plane on the leg in progress; the city map sits low over the current place in 3D and flies to the next as a seam crosses the view.
+- **Looks.** `L` cycles colour grades (Film, Natural, Golden hour, Postcard, Noir, Neon).
+- **Keys.** `←` `→` turn, `N` / `P` turn to the next or previous seam, `Space` auto-turn, `T` the tuning drawer (blend mode and width, curved seams, colour matching, light sweep, seam overlay).
+
+`npm run deploy` builds a copy with only the graph's panoramas and publishes it to Cloudflare Pages; it uses `VITE_MAPBOX_TOKEN_DEPLOY` (a token restricted to the site's address), never the local token.
 
 ## Current Progress
 

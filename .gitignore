@@ -7,3 +7,4 @@ public/panos.json
 secrets.env
 .env.local
 public/route.json
+public/graph.json

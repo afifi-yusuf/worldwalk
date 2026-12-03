@@ -4,18 +4,24 @@ import '@fontsource/barlow-condensed/500.css';
 import '@fontsource/barlow-condensed/600.css';
 import './style.css';
 import * as THREE from 'three';
-import { distanceKm, located } from './geo.js';
+import { distanceKm } from './geo.js';
+import { MIN_DWELL, createPlanner, localTime, zoneOffset } from './journey.js';
+import { SEAM_REACH, SEAM_ROWS, fitSeam } from './seam.js';
 import { initMap } from './map.js';
+import { initPlanner } from './planner.js';
 
 // The viewer treats rotation as a line, not a circle: `travel` is the
-// unwrapped heading in radians and keeps growing as you turn. That line is
-// cut into segments of `segment` degrees and each segment shows one panorama
-// (a "stop") from the sequence. Seams between segments sit at fixed headings,
-// so the part of the view that has crossed a seam already shows the next stop
-// while the rest still shows the current one.
+// unwrapped heading in radians and keeps growing as you turn. A journey cuts
+// that line into stops, one panorama each. The seam between two stops sits at
+// a fixed point on the line, so the part of the view that has crossed it
+// already shows the next place while the rest still shows the current one.
 
 const DEG = Math.PI / 180;
+const TAU = 2 * Math.PI;
+const FAR = 1e6; // stands in for "no seam in this direction"
+const PANO_BASE = (import.meta.env.VITE_PANO_BASE || '/panos').replace(/\/$/, '');
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const coarse = window.matchMedia('(pointer: coarse)');
 const canvas = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -23,13 +29,26 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 const placeholder = new THREE.DataTexture(new Uint8Array([10, 10, 11, 255]), 1, 1);
 placeholder.colorSpace = THREE.SRGBColorSpace;
 placeholder.needsUpdate = true;
+const straight = new THREE.DataTexture(new Uint8Array([128]), 1, 1, THREE.RedFormat);
+straight.needsUpdate = true;
+
+// Looks: a grade applied to the finished picture. Besides style, one grade
+// over every panorama makes pictures from different cameras sit together.
+const LOOKS = [
+  { name: 'Film', contrast: 1.1, saturation: 1.08, warm: [1.02, 1, 0.97], shadow: [0.95, 1, 1.07], highlight: [1.05, 1, 0.94], vignette: 0.36, grain: 0.03, fade: 0.03 },
+  { name: 'Natural', contrast: 1, saturation: 1, warm: [1, 1, 1], shadow: [1, 1, 1], highlight: [1, 1, 1], vignette: 0.14, grain: 0, fade: 0 },
+  { name: 'Golden hour', contrast: 1.08, saturation: 1.16, warm: [1.12, 1, 0.82], shadow: [1.04, 0.97, 1.02], highlight: [1.1, 1, 0.86], vignette: 0.42, grain: 0.02, fade: 0.04 },
+  { name: 'Postcard', contrast: 1.16, saturation: 1.38, warm: [1.03, 1.01, 0.98], shadow: [0.97, 1, 1.05], highlight: [1.03, 1.01, 0.97], vignette: 0.22, grain: 0, fade: 0 },
+  { name: 'Noir', contrast: 1.32, saturation: 0, warm: [1, 1, 1], shadow: [0.97, 1, 1.04], highlight: [1.02, 1, 0.97], vignette: 0.56, grain: 0.07, fade: 0.02 },
+  { name: 'Neon', contrast: 1.2, saturation: 1.42, warm: [0.97, 0.98, 1.08], shadow: [0.8, 0.9, 1.3], highlight: [1.22, 0.95, 1.12], vignette: 0.48, grain: 0.03, fade: 0 },
+];
 
 const material = new THREE.ShaderMaterial({
   depthTest: false,
   uniforms: {
     uPanoA: { value: placeholder }, // before the seam
     uPanoB: { value: placeholder }, // after the seam
-    uOffsetA: { value: 0 }, // extra yaw per panorama, for aligned transitions later
+    uOffsetA: { value: 0 }, // each panorama's own rotation
     uOffsetB: { value: 0 },
     uYaw: { value: 0 },
     uPitch: { value: 0 },
@@ -39,6 +58,22 @@ const material = new THREE.ShaderMaterial({
     uBlend: { value: 0 },
     uMultiband: { value: 1 },
     uShowSeam: { value: 0 },
+    uCurve: { value: straight }, // how far the seam bends at each height
+    uCurveSpan: { value: SEAM_REACH * DEG },
+    uGainA: { value: new THREE.Vector3(1, 1, 1) },
+    uGainB: { value: new THREE.Vector3(1, 1, 1) },
+    uMatchReach: { value: 75 * DEG },
+    uSweep: { value: 0 },
+    uTime: { value: 0 },
+    uContrast: { value: 1 },
+    uSaturation: { value: 1 },
+    uWarm: { value: new THREE.Vector3(1, 1, 1) },
+    uShadow: { value: new THREE.Vector3(1, 1, 1) },
+    uHighlight: { value: new THREE.Vector3(1, 1, 1) },
+    uVignette: { value: 0 },
+    uGrain: { value: 0 },
+    uFade: { value: 0 },
+    uDim: { value: 1 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -50,8 +85,11 @@ const material = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     uniform sampler2D uPanoA;
     uniform sampler2D uPanoB;
+    uniform sampler2D uCurve;
     uniform float uOffsetA, uOffsetB, uYaw, uPitch, uTanHalfFov, uAspect;
-    uniform float uSeam, uBlend, uMultiband, uShowSeam;
+    uniform float uSeam, uBlend, uMultiband, uShowSeam, uCurveSpan, uMatchReach, uSweep, uTime;
+    uniform float uContrast, uSaturation, uVignette, uGrain, uFade, uDim;
+    uniform vec3 uGainA, uGainB, uWarm, uShadow, uHighlight;
     varying vec2 vUv;
 
     const float PI = 3.141592653589793;
@@ -76,12 +114,19 @@ const material = new THREE.ShaderMaterial({
       float az = atan(dir.x, -dir.z); // heading of this pixel relative to the view centre
       float lat = asin(clamp(dir.y, -1.0, 1.0));
       float lon = uYaw + az;
-      float past = az - uSeam; // > 0 once this pixel is beyond the seam
+      // The seam is not a straight line: at each height it sits where the two
+      // pictures agree best (worked out in seam.js when both have loaded).
+      float bend = (texture2D(uCurve, vec2(0.5, lat / PI + 0.5)).r * 2.0 - 1.0) * uCurveSpan;
+      float past = az - uSeam - bend; // > 0 once this pixel is beyond the seam
+
+      // Near the seam each picture leans towards the other's colour.
+      vec3 ga = mix(vec3(1.0), uGainA, 1.0 - smoothstep(0.0, uMatchReach, -past));
+      vec3 gb = mix(vec3(1.0), uGainB, 1.0 - smoothstep(0.0, uMatchReach, past));
 
       vec2 uvA = panoUv(lon + uOffsetA, lat);
       vec2 uvB = panoUv(lon + uOffsetB, lat);
-      vec3 a = textureLod(uPanoA, uvA, 0.0).rgb;
-      vec3 b = textureLod(uPanoB, uvB, 0.0).rgb;
+      vec3 a = textureLod(uPanoA, uvA, 0.0).rgb * ga;
+      vec3 b = textureLod(uPanoB, uvB, 0.0).rgb * gb;
       vec3 color;
 
       if (abs(past) > uBlend * 0.5) {
@@ -95,8 +140,8 @@ const material = new THREE.ShaderMaterial({
         // broad colour and brightness merge over the full blend width.
         color = vec3(0.0);
         for (int i = 0; i < BANDS; i++) {
-          vec3 aNext = textureLod(uPanoA, uvA, float(i + 1)).rgb;
-          vec3 bNext = textureLod(uPanoB, uvB, float(i + 1)).rgb;
+          vec3 aNext = textureLod(uPanoA, uvA, float(i + 1)).rgb * ga;
+          vec3 bNext = textureLod(uPanoB, uvB, float(i + 1)).rgb * gb;
           float width = uBlend * exp2(0.7 * float(i - BANDS)); // finest band ~ 1/11 of the blend
           color += mix(a - aNext, b - bNext, crossing(past, width));
           a = aNext;
@@ -105,11 +150,28 @@ const material = new THREE.ShaderMaterial({
         color += mix(a, b, crossing(past, uBlend));
       }
 
+      // A soft wash of light that rides the seam across the view.
+      // It brightens what is there, so it stays gentle on dark streets.
+      color += uSweep * vec3(1.0, 0.8, 0.5) * exp(-pow(past / 0.42, 2.0)) * (0.15 + 2.0 * color);
+
       if (uShowSeam > 0.5) {
         float line = 1.0 - smoothstep(0.0, 0.004, abs(past));
         float edge = 1.0 - smoothstep(0.0, 0.002, abs(abs(past) - uBlend * 0.5));
         color = mix(color, vec3(1.0, 0.25, 0.2), max(line, edge * 0.6));
       }
+
+      // The look, applied in display space.
+      vec3 g = pow(max(color, 0.0), vec3(1.0 / 2.2)) * uWarm;
+      float l = dot(g, vec3(0.299, 0.587, 0.114));
+      g = mix(vec3(l), g, uSaturation);
+      g = (g - 0.5) * uContrast + 0.5;
+      g *= mix(uShadow, uHighlight, smoothstep(0.05, 0.85, l));
+      g = g * (1.0 - uFade) + uFade * 0.55;
+      float r = length(p * vec2(uAspect, 1.0)) / length(vec2(uAspect, 1.0));
+      g *= 1.0 - uVignette * smoothstep(0.3, 1.05, r);
+      g += (fract(sin(dot(gl_FragCoord.xy + mod(uTime, 10.0) * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * uGrain;
+      color = pow(clamp(g, 0.0, 1.0), vec3(2.2)) * uDim;
+
       gl_FragColor = vec4(color, 1.0);
       #include <colorspace_fragment>
     }
@@ -128,106 +190,85 @@ const state = {
   travel: 0, // unwrapped heading, radians
   pitch: 0,
   fov: 70 * DEG, // vertical
-  segment: 180 * DEG,
   blend: 30 * DEG,
-  seam: 90 * DEG, // heading of the seam inside each panorama
+  look: 0,
 };
-let panos = [];
-let order = []; // sequence of indices into panos
+let graph = null;
+let planner = null;
 let map = null;
+let journey = null; // { stops, km, from, to, cities }
+let mode = 'plan'; // 'plan' while choosing a trip, 'travel' once under way
 let turn = null; // eased turn in progress: { from, to, start, duration }
 
-const TAU = 2 * Math.PI;
 const mod = (n, m) => ((n % m) + m) % m;
-const pad = (n) => String(n).padStart(2, '0');
+const clamp = THREE.MathUtils.clamp;
 
 // ---- routes ----------------------------------------------------------------
 
-// A route says, for every stop s (any integer, the line never ends in either
-// direction): which panorama it shows, how far that panorama is rotated, and
-// where on the travel line the seam to stop s + 1 sits.
+// A route says, for every stop s: which panorama it shows, how far that
+// panorama is rotated, and where on the travel line the seam to stop s + 1
+// sits. Before the first stop and after the last there are no seams: you can
+// keep turning, and you stay where you are.
+const FIRST_SEAM = 110 * DEG; // the first seam is at least this far to the right of where you start
 
-// Manifest order, every panorama facing the same way, seams evenly spaced.
-function uniformRoute() {
-  return {
-    matched: false,
-    length: () => order.length,
-    pano: (s) => panos[order[mod(s, order.length)]],
-    offset: () => 0,
-    seamAfter: (s) => state.seam + s * state.segment,
-    positionOf: (pano) => order.indexOf(panos.indexOf(pano)),
-  };
-}
-
-// The loop found by scripts/build-route.mjs. Each seam joins heading `exit` of
-// one panorama to heading `entry` of the next, so every stop gets its own
-// rotation, and seams fall wherever those headings come round.
-const MIN_DWELL = 180 * DEG; // keeps two seams from being on screen at once
-function matchedRoute(stops) {
-  const n = stops.length;
-  const byId = new Map(panos.map((pano) => [pano.id, pano]));
-  const exit = (s) => stops[mod(s, n)].exit * DEG;
-  const entry = (s) => stops[mod(s, n)].entry * DEG; // seam s as seen from stop s + 1
-  // Pano heading = travel + offset. Known: seams for lo..hi, offsets for lo..hi + 1.
-  const first = 60 * DEG + mod(exit(0) - 60 * DEG, TAU);
-  const seams = new Map([[0, first]]);
-  const offsets = new Map([[0, 0], [1, mod(entry(0) - first, TAU)]]);
-  let lo = 0;
-  let hi = 0;
-  function seamAfter(s) {
-    while (hi < s) {
-      const next = hi + 1;
-      const from = seams.get(hi) + MIN_DWELL;
-      const seam = from + mod(exit(next) - offsets.get(next) - from, TAU);
-      seams.set(next, seam);
-      offsets.set(next + 1, mod(entry(next) - seam, TAU));
-      hi = next;
-    }
-    while (lo > s) {
-      const prev = lo - 1;
-      const until = seams.get(lo) - MIN_DWELL;
-      const seam = until - mod(until - (entry(prev) - offsets.get(lo)), TAU);
-      seams.set(prev, seam);
-      offsets.set(prev, mod(exit(prev) - seam, TAU));
-      lo = prev;
-    }
-    return seams.get(s);
+function journeyRoute(stops) {
+  const m = stops.length;
+  const node = (s) => graph.nodes[stops[clamp(s, 0, m - 1)].node];
+  // Panorama heading = travel + offset. The journey opens on the first
+  // panorama's best view.
+  const offsets = [node(0).best * DEG];
+  const seams = [];
+  for (let s = 0; s < m - 1; s++) {
+    const from = s === 0 ? FIRST_SEAM : seams[s - 1] + MIN_DWELL * DEG;
+    seams.push(from + mod(stops[s].exit * DEG - offsets[s] - from, TAU));
+    offsets.push(mod(stops[s].entry * DEG - seams[s], TAU));
   }
   return {
-    matched: true,
-    length: () => n,
-    pano: (s) => byId.get(stops[mod(s, n)].id),
-    offset: (s) => (seamAfter(s), seamAfter(s - 1), offsets.get(s)),
-    seamAfter,
-    positionOf: (pano) => stops.findIndex((stop) => stop.id === pano.id),
+    length: m,
+    pano: node,
+    stop: (s) => stops[clamp(s, 0, m - 1)],
+    offset: (s) => offsets[clamp(s, 0, m - 1)],
+    seamAfter: (s) => (s < 0 ? -FAR : s >= m - 1 ? FAR : seams[s]),
+    // Where a stop begins and ends for the itinerary strip, which needs
+    // finite numbers at both ends of the trip.
+    startOf: (s) => (s <= 0 ? (m > 1 ? seams[0] : TAU) - TAU : seams[s - 1]),
+    endOf: (s) => (s >= m - 1 ? (m > 1 ? seams[m - 2] : -TAU) + TAU : seams[s]),
   };
 }
 
-let route = uniformRoute();
-let routes = { manifest: route, matched: null };
+let route = null;
 let cursor = 0; // stop under the view centre, kept between frames
-let origin = 0; // travel position the journey started from
 
 function stopAt(travel) {
   while (travel >= route.seamAfter(cursor)) cursor++;
   while (travel < route.seamAfter(cursor - 1)) cursor--;
   return cursor;
 }
-const stopCentre = (s) => (route.seamAfter(s - 1) + route.seamAfter(s)) / 2;
-const positionOfStop = (s) => mod(s, route.length());
+const stopCentre = (s) => (route.startOf(s) + route.endOf(s)) / 2;
+
+function setRoute(stops) {
+  route = journeyRoute(stops);
+  cursor = 0;
+  state.travel = 0;
+  state.pitch = 0;
+  turn = null;
+  shownStop = null;
+  seamFits.clear();
+  ribbonStops.forEach((stop) => (stop.segment = null));
+}
 
 // ---- textures --------------------------------------------------------------
 
 const loader = new THREE.TextureLoader();
 const cache = new Map(); // id -> { texture, ready }
-const MAX_TEXTURES = 8;
+const MAX_TEXTURES = coarse.matches ? 5 : 8;
 
 function textureFor(pano) {
   let entry = cache.get(pano.id);
   if (!entry) {
     entry = { texture: null, ready: false };
     cache.set(pano.id, entry);
-    loader.load(`/panos/${pano.id}.jpg`, (texture) => {
+    loader.load(`${PANO_BASE}/${pano.id}.jpg`, (texture) => {
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.wrapS = THREE.RepeatWrapping;
       // Mipmaps are the frequency bands of the multi-band blend. The shader
@@ -251,15 +292,47 @@ function evict(keep) {
   }
 }
 
+// The fitted shape and colour match of each seam, worked out once both of its
+// panoramas have loaded.
+const seamFits = new Map(); // seam index -> { curve: DataTexture, gainA, gainB }
+const ONE = new THREE.Vector3(1, 1, 1);
+
+function seamFit(k) {
+  if (k < 0 || k >= route.length - 1) return null;
+  let fit = seamFits.get(k);
+  if (fit) return fit;
+  const a = cache.get(route.pano(k).id);
+  const b = cache.get(route.pano(k + 1).id);
+  if (!a?.ready || !b?.ready) return null;
+  try {
+    const { curve, gainA, gainB } = fitSeam(a.texture.image, route.stop(k).exit, b.texture.image, route.stop(k).entry);
+    const bytes = Uint8Array.from(curve, (deg) => Math.round(clamp(deg / SEAM_REACH, -1, 1) * 127 + 128));
+    const texture = new THREE.DataTexture(bytes, 1, SEAM_ROWS, THREE.RedFormat);
+    texture.minFilter = texture.magFilter = THREE.LinearFilter;
+    texture.needsUpdate = true;
+    fit = { curve: texture, gainA: new THREE.Vector3(...gainA), gainB: new THREE.Vector3(...gainB) };
+  } catch (error) {
+    console.warn('Could not fit seam', error);
+    fit = { curve: straight, gainA: ONE, gainB: ONE };
+  }
+  seamFits.set(k, fit);
+  return fit;
+}
+
 // ---- elements --------------------------------------------------------------
 
 const $ = (id) => document.getElementById(id);
 const ui = {
-  stop: $('stop'),
+  kicker: $('kicker'),
+  place: $('place'),
   meta: $('meta'),
-  intro: $('intro'),
   status: $('status'),
   credit: $('credit'),
+  next: $('next'),
+  nextLabel: $('nextLabel'),
+  nextPlace: $('nextPlace'),
+  nextDone: document.querySelector('#next .done'),
+  crossing: $('crossing'),
   ribbon: $('ribbon'),
   ticks: document.querySelector('#ribbon .ticks'),
   stops: document.querySelector('#ribbon .stops'),
@@ -267,64 +340,103 @@ const ui = {
   tuning: $('tuning'),
   showSeams: $('showSeams'),
   autoRotate: $('autoRotate'),
-  shuffle: $('shuffle'),
+  curved: $('curved'),
+  matchColour: $('matchColour'),
+  sweep: $('sweep'),
+  look: $('look'),
+  lookName: $('lookName'),
+  replan: $('replan'),
+  arrival: $('arrival'),
+  arrivalPlace: $('arrivalPlace'),
+  arrivalFacts: $('arrivalFacts'),
   cut: $('cut'),
 };
+
+const cityOf = (pano) => graph.cities[pano.city];
+// A panorama is only named after its landmark when it is close enough to see it.
+const landmarkOf = (pano) => (pano.landmark && pano.landmarkMetres <= 320 ? pano.landmark : '');
+const km = (value) => `${Math.round(value).toLocaleString()} km`;
+
+function hoursApart(fromCity, toCity) {
+  const a = zoneOffset(fromCity.tz);
+  const b = zoneOffset(toCity.tz);
+  if (a === null || b === null) return '';
+  const hours = (b - a) / 60;
+  if (hours === 0) return 'same time';
+  const text = Number.isInteger(hours) ? Math.abs(hours) : Math.abs(hours).toFixed(1);
+  return `${text} h ${hours > 0 ? 'ahead' : 'behind'}`;
+}
+
+// ---- looks -----------------------------------------------------------------
+
+function setLook(index) {
+  state.look = mod(index, LOOKS.length);
+  const look = LOOKS[state.look];
+  const u = material.uniforms;
+  u.uContrast.value = look.contrast;
+  u.uSaturation.value = look.saturation;
+  u.uWarm.value.set(...look.warm);
+  u.uShadow.value.set(...look.shadow);
+  u.uHighlight.value.set(...look.highlight);
+  u.uVignette.value = look.vignette;
+  u.uGrain.value = look.grain;
+  u.uFade.value = look.fade;
+  ui.lookName.textContent = look.name;
+  try {
+    localStorage.setItem('worldwalk.look', look.name);
+  } catch {
+    // Private windows may refuse storage; the look just won't be remembered.
+  }
+}
+ui.look.addEventListener('click', () => setLook(state.look + 1));
 
 // ---- moving between stops --------------------------------------------------
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let cutting = false;
 
-// Near stops are reached by turning there; far ones would mean spinning
-// through many places, so those dip to black and cut instead.
-async function travelToSegment(k) {
-  const from = stopAt(state.travel);
-  const steps = Math.abs(k - from);
-  if (steps === 0 || cutting) return;
-  dismissIntro();
-  ui.autoRotate.checked = false;
-
-  if (steps <= 3 && !reducedMotion.matches) {
-    turn = { from: state.travel, to: stopCentre(k), start: performance.now(), duration: 700 + 550 * steps };
-    return;
-  }
+async function throughBlack(change) {
+  if (cutting) return;
   cutting = true;
-  turn = null;
   ui.cut.classList.add('on');
-  await wait(reducedMotion.matches ? 0 : 270);
-  state.travel = stopCentre(k);
-  const target = route.pano(k);
-  textureFor(target);
-  for (let i = 0; i < 80 && !cache.get(target.id)?.ready; i++) await wait(50);
+  await wait(reducedMotion.matches ? 0 : 320);
+  await change();
   ui.cut.classList.remove('on');
   cutting = false;
 }
 
-function travelToPosition(position) {
-  if (position < 0) return;
-  const k = stopAt(state.travel);
-  const n = route.length();
-  let step = mod(position - positionOfStop(k), n);
-  if (step > n / 2) step -= n;
-  travelToSegment(k + step);
+// Near stops are reached by turning there; far ones would mean spinning
+// through many places, so those dip to black and cut instead.
+function travelToSegment(k) {
+  const from = stopAt(state.travel);
+  const steps = Math.abs(k - from);
+  if (steps === 0 || cutting) return;
+  ui.autoRotate.checked = false;
+  // Aim just inside the stop, so its seam has fully passed.
+  const target = k > from ? route.startOf(k) + 50 * DEG : route.endOf(k) - 50 * DEG;
+  if (steps <= 2 && !reducedMotion.matches) {
+    turn = { from: state.travel, to: target, start: performance.now(), duration: 1500 + 900 * steps };
+    return;
+  }
+  turn = null;
+  throughBlack(async () => {
+    state.travel = stopCentre(k);
+    const pano = route.pano(k);
+    textureFor(pano);
+    for (let i = 0; i < 80 && !cache.get(pano.id)?.ready; i++) await wait(50);
+  });
 }
 
 // ---- input -----------------------------------------------------------------
 
 const keys = new Set();
 let drag = null;
-let introGone = false;
-
-function dismissIntro() {
-  if (introGone) return;
-  introGone = true;
-  ui.intro.classList.add('gone');
-}
 
 canvas.addEventListener('pointerdown', (e) => {
+  if (mode !== 'travel') return;
   drag = { x: e.clientX, y: e.clientY };
   turn = null;
+  ui.autoRotate.checked = false;
   canvas.setPointerCapture(e.pointerId);
   canvas.classList.add('dragging');
 });
@@ -332,7 +444,7 @@ canvas.addEventListener('pointermove', (e) => {
   if (!drag) return;
   const perPixel = state.fov / canvas.clientHeight;
   state.travel -= (e.clientX - drag.x) * perPixel;
-  state.pitch = THREE.MathUtils.clamp(state.pitch + (e.clientY - drag.y) * perPixel, -85 * DEG, 85 * DEG);
+  state.pitch = clamp(state.pitch + (e.clientY - drag.y) * perPixel, -40 * DEG, 75 * DEG);
   drag = { x: e.clientX, y: e.clientY };
 });
 const endDrag = () => {
@@ -345,7 +457,7 @@ canvas.addEventListener(
   'wheel',
   (e) => {
     e.preventDefault();
-    state.fov = THREE.MathUtils.clamp(state.fov * Math.exp(e.deltaY * 0.001), 30 * DEG, 100 * DEG);
+    state.fov = clamp(state.fov * Math.exp(e.deltaY * 0.001), 35 * DEG, 95 * DEG);
   },
   { passive: false }
 );
@@ -358,25 +470,25 @@ ui.tuneToggle.addEventListener('click', () => setTuning(ui.tuning.hidden));
 
 window.addEventListener('keydown', (e) => {
   const typing = e.target instanceof HTMLInputElement && e.target.type !== 'checkbox' && e.target.type !== 'radio';
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    if (typing) return; // let sliders use their own arrow keys
-    keys.add(e.key);
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (key === 'l') return setLook(state.look + 1);
+  if (key === 't') return setTuning(ui.tuning.hidden);
+  if (key === 'Escape') return setTuning(false);
+  if (mode !== 'travel') return;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    keys.add(key);
     turn = null;
     e.preventDefault();
-  } else if (e.key === 'n' || e.key === 'N' || e.key === 'p' || e.key === 'P') {
-    // Review aid: turn straight to the next or previous seam.
+  } else if (key === 'n' || key === 'p') {
+    // Turn straight to the next or previous seam.
     const k = stopAt(state.travel);
-    const forward = e.key.toLowerCase() === 'n';
     const nearSeam = (s) => Math.abs(route.seamAfter(s) - state.travel) < 1 * DEG;
-    const to = forward ? route.seamAfter(nearSeam(k) ? k + 1 : k) : route.seamAfter(nearSeam(k - 1) ? k - 2 : k - 1);
-    dismissIntro();
+    const to = key === 'n' ? route.seamAfter(nearSeam(k) ? k + 1 : k) : route.seamAfter(nearSeam(k - 1) ? k - 2 : k - 1);
+    if (Math.abs(to) >= FAR) return;
     ui.autoRotate.checked = false;
-    turn = reducedMotion.matches ? ((state.travel = to), null) : { from: state.travel, to, start: performance.now(), duration: 1400 };
-  } else if (e.key === 't' || e.key === 'T') {
-    setTuning(ui.tuning.hidden);
-  } else if (e.key === 'Escape') {
-    setTuning(false);
-  } else if (e.key === ' ' && !(e.target instanceof HTMLButtonElement) && !(e.target instanceof HTMLInputElement)) {
+    turn = reducedMotion.matches ? ((state.travel = to), null) : { from: state.travel, to, start: performance.now(), duration: 1600 };
+  } else if (key === ' ' && !(e.target instanceof HTMLButtonElement) && !(e.target instanceof HTMLInputElement)) {
     ui.autoRotate.checked = !ui.autoRotate.checked;
     e.preventDefault();
   }
@@ -384,74 +496,30 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => keys.delete(e.key));
 window.addEventListener('blur', () => keys.clear());
 
-function bindSlider(name) {
-  const input = $(name);
-  const output = $(`${name}Out`);
-  input.addEventListener('input', () => {
-    // Keep looking at the same stop while the layout changes underneath.
-    const k = stopAt(state.travel);
-    const span = () => [route.seamAfter(k - 1), route.seamAfter(k)];
-    const [a, b] = span();
-    const within = (state.travel - a) / (b - a);
-    state[name] = Number(input.value) * DEG;
-    const [a2, b2] = span();
-    state.travel = a2 + within * (b2 - a2);
+{
+  const input = $('blend');
+  const output = $('blendOut');
+  const apply = () => {
+    state.blend = Number(input.value) * DEG;
     output.textContent = `${input.value}°`;
-    turn = null;
-  });
-  output.textContent = `${input.value}°`;
+  };
+  input.addEventListener('input', apply);
+  apply();
 }
-['segment', 'blend', 'seam'].forEach(bindSlider);
-
 document.querySelectorAll('input[name="blendMode"]').forEach((radio) =>
   radio.addEventListener('change', () => {
     if (radio.checked) material.uniforms.uMultiband.value = radio.value === 'multiband' ? 1 : 0;
   })
 );
 
-// Which route is in use. The even-spacing controls only apply to the
-// manifest-order route, so they are disabled on the matched one.
-function setRoute(name) {
-  if (!routes[name]) name = 'manifest';
-  route = routes[name];
-  cursor = 0;
-  odometerStop = null;
-  travelledKm = 0;
-  // Start a quarter turn before the first seam, inside stop 0.
-  state.travel = origin = route.seamAfter(0) - 90 * DEG;
-  turn = null;
-  ribbonStops.forEach((stop) => (stop.segment = null));
-  document.querySelectorAll('input[name="routeMode"]').forEach((radio) => {
-    radio.checked = radio.value === name;
-    if (radio.value === 'matched') radio.disabled = !routes.matched;
-  });
-  for (const id of ['segment', 'seam', 'shuffle']) $(id).disabled = route.matched;
-}
-document.querySelectorAll('input[name="routeMode"]').forEach((radio) =>
-  radio.addEventListener('change', () => radio.checked && setRoute(radio.value))
-);
+// ---- itinerary strip ---------------------------------------------------------
 
-ui.shuffle.addEventListener('click', () => {
-  if (route.matched) return;
-  const slot = positionOfStop(stopAt(state.travel));
-  const current = order[slot];
-  for (let i = order.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [order[i], order[j]] = [order[j], order[i]];
-  }
-  // Keep the stop on screen where it is in the sequence.
-  const at = order.indexOf(current);
-  [order[slot], order[at]] = [order[at], order[slot]];
-  ribbonStops.forEach((stop) => (stop.segment = null));
-});
-
-// ---- route ribbon ----------------------------------------------------------
-
-// A fixed pool of thumbnails that is re-used as the route slides past. Each
-// one sits where its segment is on the travel line, so turning right pulls
-// the next stop in from the right until it reaches the needle.
-const RIBBON_REACH = 5;
+// A fixed pool of thumbnails that is re-used as the trip slides past. Each one
+// sits where its stop is on the travel line, so turning right pulls the next
+// place in from the right until it reaches the needle.
+const RIBBON_REACH = 4;
 const ribbonStops = [];
+let ribbonStandard = 0; // width in pixels of a stop you stay in for half a turn
 
 function buildRibbon() {
   for (let i = -RIBBON_REACH; i <= RIBBON_REACH; i++) {
@@ -464,39 +532,140 @@ function buildRibbon() {
     const label = document.createElement('span');
     button.append(img, label);
     const stop = { button, img, label, segment: null };
-    button.addEventListener('click', () => travelToSegment(stop.segment));
+    button.addEventListener('click', () => stop.segment !== null && travelToSegment(stop.segment));
     ui.stops.append(button);
     ribbonStops.push(stop);
   }
 }
 
 function updateRibbon(current) {
-  // 180 degrees of turning is one standard thumbnail wide; a stop you stay in
-  // for longer gets a proportionally longer thumbnail.
-  const standard = ribbonStops[0].button.offsetHeight / 0.31;
+  // Half a turn is one standard thumbnail wide; a stop you stay in for longer
+  // gets a proportionally longer thumbnail.
+  // Measured on a slot that is showing (a hidden one has no height).
+  const shown = ribbonStops.find((stop) => !stop.button.hidden);
+  if (shown?.button.offsetHeight) ribbonStandard = shown.button.offsetHeight / 0.31;
+  const standard = ribbonStandard;
+  if (!standard) return;
   const gap = 8;
   const pxPerRad = (standard + gap) / Math.PI;
   ribbonStops.forEach((stop, i) => {
     // Slots keep their stop as long as possible so images are not reloaded.
     const k = current + mod(i - current, ribbonStops.length) - RIBBON_REACH;
+    const exists = k >= 0 && k < route.length;
+    if (stop.button.hidden === exists) stop.button.hidden = !exists;
+    if (!exists) return void (stop.segment = null);
     if (stop.segment !== k) {
       stop.segment = k;
-      const position = positionOfStop(k);
-      stop.img.src = `/panos/thumbs/${route.pano(k).id}.jpg`;
-      stop.label.textContent = pad(position + 1);
-      stop.button.setAttribute('aria-label', `Go to stop ${position + 1}`);
+      const pano = route.pano(k);
+      stop.img.src = `${PANO_BASE}/thumbs/${pano.id}.jpg`;
+      stop.label.textContent = cityOf(pano).name;
+      stop.button.setAttribute('aria-label', `Go to stop ${k + 1}: ${cityOf(pano).name}`);
     }
-    const from = route.seamAfter(k - 1);
-    const width = Math.round((route.seamAfter(k) - from) * pxPerRad - gap);
+    const from = route.startOf(k);
+    const width = Math.round((route.endOf(k) - from) * pxPerRad - gap);
     if (stop.width !== width) stop.button.style.width = `${(stop.width = width)}px`;
     const x = (from - state.travel) * pxPerRad + gap / 2;
     stop.button.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0)`;
     stop.button.classList.toggle('current', k === current);
+    stop.button.classList.toggle('passed', k < current);
   });
   // Ruler: one tick every 30 degrees, sliding with the view.
   const tick = 30 * DEG * pxPerRad;
   ui.ticks.style.setProperty('--tick', `${tick}px`);
   ui.ticks.style.backgroundPositionX = `calc(50% - ${mod(state.travel * pxPerRad, tick).toFixed(1)}px)`;
+}
+
+// ---- heads-up display --------------------------------------------------------
+
+let shownStop = null;
+let shownMeta = '';
+let shownNext = '';
+let arrived = false;
+let crossingTimer = 0;
+
+function kmSoFar(s) {
+  let total = 0;
+  for (let i = 1; i <= s; i++) total += distanceKm(route.pano(i - 1), route.pano(i));
+  return total;
+}
+
+function announceCrossing(fromStop, toStop) {
+  const from = route.pano(fromStop);
+  const to = route.pano(toStop);
+  const forward = toStop > fromStop;
+  ui.crossing.querySelector('.leg').textContent = `${forward ? 'Arriving from' : 'Back from'} ${cityOf(from).name}`;
+  ui.crossing.querySelector('.name').textContent = cityOf(to).name;
+  ui.crossing.querySelector('.facts').textContent = [km(distanceKm(from, to)), hoursApart(cityOf(from), cityOf(to)), `${localTime(cityOf(to).tz)} local`]
+    .filter(Boolean)
+    .join('  ·  ');
+  ui.crossing.classList.remove('show');
+  void ui.crossing.offsetWidth; // restart the animation
+  ui.crossing.classList.add('show');
+  clearTimeout(crossingTimer);
+  crossingTimer = setTimeout(() => ui.crossing.classList.remove('show'), 3200);
+}
+
+function updateHud(current) {
+  const pano = route.pano(current);
+  const city = cityOf(pano);
+
+  if (current !== shownStop) {
+    ui.kicker.textContent = mode === 'travel' ? landmarkOf(pano) || `Stop ${current + 1} of ${route.length}` : 'worldwalk';
+    ui.place.textContent = city.name;
+    if (shownStop !== null && mode === 'travel') {
+      ui.place.classList.remove('arrive');
+      void ui.place.offsetWidth; // restart the arrival animation
+      ui.place.classList.add('arrive');
+      announceCrossing(shownStop, current);
+    }
+    shownStop = current;
+    ui.credit.textContent = pano.credit ? `Image: ${pano.credit}${pano.captured ? `, ${pano.captured.slice(0, 4)}` : ''}` : '';
+
+    // Reaching the last stop ends the trip; turning back hides the card again.
+    const atEnd = mode === 'travel' && route.length > 1 && current === route.length - 1;
+    if (atEnd && !arrived) {
+      arrived = true;
+      const start = cityOf(route.pano(0));
+      ui.arrivalPlace.textContent = city.name;
+      ui.arrivalFacts.textContent =
+        `${km(journey.km)} from ${start.name} through ${route.length - 2 === 1 ? '1 other city' : `${route.length - 2} other cities`}, ` +
+        `in ${(state.travel / TAU).toFixed(1)} turns of your head.`;
+      setTimeout(() => arrived && (ui.arrival.hidden = false), reducedMotion.matches ? 0 : 2600);
+    } else if (!atEnd) {
+      arrived = false;
+      ui.arrival.hidden = true;
+    }
+  }
+
+  let meta = '';
+  if (mode === 'travel') {
+    const start = cityOf(route.pano(0));
+    const flown = kmSoFar(current);
+    meta = [
+      city.tz ? `${localTime(city.tz)} local` : '',
+      current > 0 && city !== start ? `${hoursApart(start, city)} of ${start.name}`.replace('same time of', 'same time as') : '',
+      flown >= 1 ? `${km(flown)} travelled` : '',
+    ]
+      .filter(Boolean)
+      .join('  ·  ');
+  }
+  if (meta !== shownMeta) ui.meta.textContent = shownMeta = meta;
+
+  // How far to turn, and where it leads.
+  const hasNext = mode === 'travel' && current < route.length - 1;
+  if (ui.next.hidden === hasNext) ui.next.hidden = !hasNext;
+  if (hasNext) {
+    const left = route.seamAfter(current) - state.travel;
+    const whole = route.seamAfter(current) - Math.max(route.startOf(current), route.seamAfter(current) - TAU);
+    const label = `${Math.max(0, Math.round(left / DEG))}° to `;
+    if (label !== shownNext) ui.nextLabel.textContent = shownNext = label;
+    const name = cityOf(route.pano(current + 1)).name;
+    if (ui.nextPlace.textContent !== name) ui.nextPlace.textContent = name;
+    ui.nextDone.style.strokeDashoffset = String(100 * clamp(left / whole, 0, 1));
+  }
+
+  const loading = !cache.get(pano.id)?.ready;
+  if (loading !== (ui.status.textContent !== '')) ui.status.textContent = loading ? 'Loading panorama…' : '';
 }
 
 // ---- frame -----------------------------------------------------------------
@@ -512,12 +681,14 @@ function resize() {
 
 const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 let last = performance.now();
-let shownTitle = null;
-let shownMeta = '';
-let odometerStop = null;
-let travelledKm = 0;
+let dim = 0.5;
 
 function frame(now) {
+  render(now);
+  requestAnimationFrame(frame);
+}
+
+function render(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
 
@@ -529,10 +700,10 @@ function frame(now) {
     let rate = 0;
     if (keys.has('ArrowRight')) rate += 60;
     if (keys.has('ArrowLeft')) rate -= 60;
-    if (ui.autoRotate.checked && !drag) rate += 12;
+    if (mode === 'plan' && !reducedMotion.matches) rate += 4; // the backdrop drifts while you plan
+    else if (ui.autoRotate.checked && !drag) rate += 14;
     state.travel += rate * DEG * dt;
   }
-  if (!introGone && Math.abs(state.travel - origin) > 25 * DEG) dismissIntro();
 
   resize();
 
@@ -544,6 +715,12 @@ function frame(now) {
   const seamHeading = route.seamAfter(k);
   const before = route.pano(k);
   const after = route.pano(k + 1);
+  const fit = seamFit(k);
+  // Narrow screens see less of the scene, so the seam's approach is shorter.
+  const aspect = material.uniforms.uAspect.value;
+  const halfView = Math.atan(Math.tan(state.fov / 2) * aspect);
+  const FLIGHT = clamp(halfView * 0.95, 18 * DEG, 48 * DEG);
+  const crossed = clamp((FLIGHT - (seamHeading - state.travel)) / (2 * FLIGHT), 0, 1);
 
   const u = material.uniforms;
   u.uPanoA.value = textureFor(before);
@@ -553,9 +730,17 @@ function frame(now) {
   u.uYaw.value = mod(state.travel, TAU);
   u.uPitch.value = state.pitch;
   u.uTanHalfFov.value = Math.tan(state.fov / 2);
-  u.uSeam.value = seamHeading - state.travel;
+  u.uSeam.value = clamp(seamHeading - state.travel, -FAR, FAR);
   u.uBlend.value = state.blend;
   u.uShowSeam.value = ui.showSeams.checked ? 1 : 0;
+  u.uCurve.value = fit && ui.curved.checked ? fit.curve : straight;
+  u.uGainA.value = fit && ui.matchColour.checked ? fit.gainA : ONE;
+  u.uGainB.value = fit && ui.matchColour.checked ? fit.gainB : ONE;
+  u.uSweep.value = ui.sweep.checked && mode === 'travel' ? 0.14 * Math.sin(Math.PI * crossed) ** 2 : 0;
+  u.uTime.value = now / 1000;
+  // The planner sits over a dimmed picture; the journey gets the full one.
+  dim += ((mode === 'plan' ? 0.42 : 1) - dim) * Math.min(1, dt * 4);
+  u.uDim.value = dim;
 
   // Warm the neighbours so the next seam is ready before it is visible.
   const keep = new Set([before.id, after.id]);
@@ -568,80 +753,134 @@ function frame(now) {
 
   renderer.render(scene, camera);
 
-  const position = positionOfStop(current);
-  const pano = route.pano(current);
-
-  // The title is the place when it is known, otherwise the stop number.
-  const title = pano.place ?? `Stop ${pad(position + 1)}`;
-  if (title !== shownTitle) {
-    ui.stop.textContent = title;
-    if (shownTitle !== null) {
-      ui.stop.classList.remove('arrive');
-      void ui.stop.offsetWidth; // restart the arrival animation
-      ui.stop.classList.add('arrive');
-    }
-    shownTitle = title;
+  updateHud(current);
+  if (mode === 'travel') {
+    updateRibbon(current);
+    // The map's flight is tied to the seam: it leaves as the seam comes into
+    // view on the right and lands as the seam leaves on the left.
+    const compass = (pano, s) => (pano.heading ?? 0) + (state.travel + route.offset(s)) / DEG;
+    map?.update({
+      from: before,
+      to: after,
+      t: crossed * crossed * (3 - 2 * crossed),
+      bearingFrom: compass(before, k),
+      bearingTo: compass(after, k + 1),
+      stop: current,
+    });
   }
-  const credit = pano.credit ? `Image: ${pano.credit}` : '';
-  if (ui.credit.textContent !== credit) ui.credit.textContent = credit;
-  // Odometer: distance between the places of every stop passed through.
-  if (odometerStop === null) odometerStop = current;
-  for (; odometerStop !== current; odometerStop += Math.sign(current - odometerStop)) {
-    const here = route.pano(odometerStop);
-    const there = route.pano(odometerStop + Math.sign(current - odometerStop));
-    if (located(here) && located(there)) travelledKm += distanceKm(here, there);
-  }
-  const turns = Math.abs(state.travel - origin) / TAU;
-  const meta =
-    `Stop ${position + 1} of ${route.length()} · ${turns.toFixed(1)} ${turns.toFixed(1) === '1.0' ? 'turn' : 'turns'}` +
-    (travelledKm >= 1 ? ` · ${Math.round(travelledKm).toLocaleString()} km travelled` : '') +
-    (pano.placeholder ? ' · placeholder location' : '');
-  if (meta !== shownMeta) ui.meta.textContent = shownMeta = meta;
+}
 
-  const loading = !cache.get(pano.id)?.ready;
-  if (loading !== (ui.status.textContent !== '')) ui.status.textContent = loading ? 'Loading panorama…' : '';
+// For poking at the viewer from the browser console while developing.
+if (import.meta.env.DEV) window.worldwalk = { state, render, route: () => route };
 
-  updateRibbon(current);
-  // The map's flight is tied to the seam: it leaves as the seam comes into
-  // view on the right and lands as the seam leaves on the left.
-  const FLIGHT = 45 * DEG;
-  const crossed = THREE.MathUtils.clamp((FLIGHT - (seamHeading - state.travel)) / (2 * FLIGHT), 0, 1);
-  const compass = (stopPano, s) => (stopPano.heading ?? 0) + (state.travel + route.offset(s)) / DEG;
-  map?.update({
-    from: before,
-    to: after,
-    t: crossed * crossed * (3 - 2 * crossed),
-    bearingFrom: compass(before, k),
-    bearingTo: compass(after, k + 1),
+// ---- trips -------------------------------------------------------------------
+
+function setMode(next) {
+  mode = next;
+  document.body.classList.toggle('planning', mode === 'plan');
+  document.body.classList.toggle('travelling', mode === 'travel');
+  map?.setMode(mode);
+}
+
+// The planner's backdrop: one city's best panorama, drifting.
+function showBackdrop(cityIndex) {
+  journey = null;
+  setRoute([{ node: graph.cities[cityIndex].hero }]);
+}
+
+function begin(trip) {
+  // The address names the trip, so it can be shared or reloaded.
+  const names = new URLSearchParams({ from: graph.cities[trip.from].name, to: graph.cities[trip.to].name });
+  history.replaceState(null, '', `?${names}`);
+  throughBlack(async () => {
+    journey = trip;
+    arrived = false;
+    ui.arrival.hidden = true;
+    setRoute(trip.stops);
+    const first = route.pano(0);
+    textureFor(first);
+    textureFor(route.pano(1));
+    map?.setJourney(trip.stops.map((stop) => graph.nodes[stop.node]));
+    setMode('travel');
+    for (let i = 0; i < 80 && !cache.get(first.id)?.ready; i++) await wait(50);
   });
-
-  requestAnimationFrame(frame);
 }
 
 async function start() {
-  const response = await fetch('/panos.json').catch(() => null);
-  if (!response?.ok) {
-    ui.status.textContent = 'No panoramas found. Run "npm run prepare-data", then reload.';
-    return;
-  }
-  try {
-    panos = await response.json();
-  } catch {
-    ui.status.textContent = 'No panoramas found. Run "npm run prepare-data", then reload.';
-    return;
-  }
-  order = panos.map((_, i) => i);
-  const found = await fetch('/route.json')
-    .then((r) => r.json())
+  graph = await fetch('/graph.json')
+    .then((r) => (r.ok ? r.json() : null))
     .catch(() => null);
-  if (found?.stops?.length) routes.matched = matchedRoute(found.stops);
-  setRoute(routes.matched ? 'matched' : 'manifest');
+  if (!graph?.nodes?.length) {
+    document.body.classList.remove('planning');
+    ui.status.textContent = 'No journey graph found. Run "npm run prepare-data", "npm run embed" and "npm run build-graph", then reload.';
+    return;
+  }
+  planner = createPlanner(graph);
+
+  let remembered = 0;
+  try {
+    remembered = Math.max(0, LOOKS.findIndex((look) => look.name === localStorage.getItem('worldwalk.look')));
+  } catch {
+    // No storage: start on the default look.
+  }
+  setLook(remembered);
+
+  const featured = Math.floor(Math.random() * graph.cities.length);
+  showBackdrop(featured);
   buildRibbon();
   requestAnimationFrame(frame);
+
+  let resumeFrom = null; // set while planning the next leg from where you stand
+  let backdropCity = featured;
+  const planning = initPlanner({
+    graph,
+    planner,
+    thumb: (node) => `${PANO_BASE}/thumbs/${graph.nodes[node].id}.jpg`,
+    onPreview: (trip, fromCity) => {
+      // The backdrop is the chosen start city (unless you are standing somewhere already).
+      if (fromCity !== null && fromCity !== backdropCity && mode === 'plan' && resumeFrom === null) showBackdrop((backdropCity = fromCity));
+      map?.showPlan(trip ? trip.stops.map((stop) => graph.nodes[stop.node]) : null);
+    },
+    onSelection: (from, to) => map?.setSelection(from, to),
+    onStart: begin,
+  });
+
+  // Carrying on from the place you ended in, or starting over.
+  const replan = (fromHere) =>
+    throughBlack(async () => {
+      const here = route.stop(stopAt(state.travel)).node;
+      ui.arrival.hidden = true;
+      resumeFrom = fromHere ? here : null;
+      setMode('plan');
+      planning.reset(fromHere ? { fromCity: graph.nodes[here].city, startNode: here } : {});
+      setRoute([{ node: here }]);
+    });
+  ui.replan.addEventListener('click', () => {
+    history.replaceState(null, '', location.pathname);
+    replan(false);
+  });
+  $('onward').addEventListener('click', () => replan(true));
+  $('stay').addEventListener('click', () => (ui.arrival.hidden = true));
+
+  // A link such as ?from=Paris&to=Kyoto opens straight into that trip.
+  const asked = new URLSearchParams(location.search);
+  const named = (key) => graph.cities.findIndex((city) => city.name.toLowerCase() === (asked.get(key) ?? '').toLowerCase());
+  if (named('from') !== -1 && named('to') !== -1 && named('from') !== named('to')) {
+    const trip = planner.plan(named('from'), named('to'));
+    if (trip) begin(trip);
+  }
+
   // The globe loads in the background so it never holds up the viewer.
-  initMap(panos)
-    .then((ready) => (map = ready))
-    .catch((error) => console.error('Map failed to load', error));
+  initMap(graph, { onPickCity: (city) => planning.pick(city) })
+    .then((ready) => {
+      map = ready;
+      map?.setMode(mode);
+      planning.mapReady(Boolean(map));
+    })
+    .catch((error) => {
+      console.error('Map failed to load', error);
+      planning.mapReady(false);
+    });
 }
 
 start();

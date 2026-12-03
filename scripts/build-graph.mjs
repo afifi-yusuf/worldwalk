@@ -1,32 +1,32 @@
-// Finds, for every pair of panoramas, the pair of headings at which they agree
-// best, then orders the panoramas into a loop that uses the best seams.
+// Builds the graph of seams the viewer plans journeys on.
 //
-// A transition from panorama A to panorama B is defined by two headings: the
-// seam sits at heading `exit` in A and at heading `entry` in B, and B is
-// rotated so the two line up. Because B can be rotated freely and the seam can
-// sit anywhere, each pair offers HEADINGS x HEADINGS candidate seams.
+// A seam between panoramas A and B is defined by two headings: it sits at
+// heading `exit` in A and at heading `entry` in B, and B is rotated so the two
+// line up. Because B can be rotated freely and the seam can sit anywhere, each
+// pair offers HEADINGS x HEADINGS candidate seams.
 //
-// A candidate is scored by how much the two panoramas differ inside the strip
-// that the blend will cover (STRIP_CELLS wide, centred on the seam), comparing
-// brightness structure, colour and edges cell by cell. Lower is better. This
-// is a hand-built measure of seam agreement, not a learned similarity.
+// A candidate is scored on two things, lower being better:
+//   - pixels: how much the two panoramas differ inside the strip the blend
+//     will cover (STRIP_CELLS wide, centred on the seam), comparing brightness
+//     structure, colour and edges cell by cell;
+//   - content: how unlike the two views centred on the seam are according to
+//     CLIP (scripts/embed.mjs), so a street joins a street and not a wall that
+//     happens to have the same colours.
 //
-// To scale to a thousand or more panoramas the search runs in two stages on
-// all CPU cores: every candidate is first scored on a short random projection
-// of its descriptor, then the few best candidates per pair are re-scored
-// exactly. `--exhaustive` scores every candidate exactly instead (slow; used
-// to check that the fast search finds the same seams).
+// The search runs in two stages on all CPU cores: every candidate is first
+// scored on a short random projection of its pixel descriptor plus the content
+// term, then the few best candidates per pair are re-scored exactly.
 //
-// Pairs of panoramas closer together than MIN_KM are not allowed to join, so
-// the route cannot pass off neighbouring shots of one street as travel. When a
-// panorama has no real position it may only join one that has; if no panorama
-// has a real position, every pair is allowed.
+// Which panoramas take part:
+//   - only ones with a position, in a city with at least MIN_CITY_PANOS left;
+//   - not partly black, dark, blurred or featureless (pixel checks);
+//   - appealing enough according to CLIP, and at most MAX_PER_CITY per city,
+//     best first, so landmarks and good streets win over car parks.
 //
-// Panoramas that have no position (when others do), are badly tilted, partly
-// black, dark, blurred or featureless are left out,
-// and no seam is placed where a strip is largely black.
+// Every panorama keeps its best seam to each other city. Seams inside a city
+// are not kept: every seam in a journey should take you somewhere new.
 //
-// Output: public/route.json, read by the viewer.
+// Output: public/graph.json, read by the viewer (src/journey.js plans on it).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -50,9 +50,14 @@ const MEAN_WEIGHT = 0.5; // overall brightness matters less: the blend evens it 
 const DIM = STRIP_CELLS * ROWS * CHANNELS + 1;
 const PROJECTED = 64; // length of the short descriptor used by the first stage
 const SHORTLIST = 16; // candidates per pair re-scored exactly
-const MIN_KM = 0.5;
-// Panoramas that cannot give a believable seam are left out of the route.
-const MAX_TILT = 8; // degrees off level (from the source's camera rotation, when known)
+const CLIP_VIEWS = 12; // must match scripts/embed.mjs
+const CLIP_DIM = 512;
+const CLIP_WEIGHT = 0.15; // cost added per unit of (1 - similarity) between the two views at the seam
+const TYPICAL_RMS = 0.06; // used to put the content term on the first stage's scale
+const MIN_APPEAL = Number(process.env.MIN_APPEAL ?? 0.5); // CLIP appeal below this is left out
+const MAX_PER_CITY = 70;
+const MIN_CITY_PANOS = 4;
+// Panoramas that cannot give a believable seam are left out.
 const MAX_BLACK = 0.05; // share of the band that is black: half-sphere cameras, masks
 const MIN_BRIGHTNESS = 0.3; // mean brightness of the band: night shots, tunnels
 const MIN_SHARPNESS = 0.1; // spread of the Laplacian at 2048 px: blur, haze, pictures of nothing
@@ -62,29 +67,22 @@ const BLACK = 0.03; // a cell darker than this counts as black
 // ---- worker: best seam for each pair ---------------------------------------
 
 if (!isMainThread) {
-  const { n, exhaustive, allowAll } = workerData;
+  const { n } = workerData;
   const full = new Float32Array(workerData.full);
   const fullNorms = new Float32Array(workerData.fullNorms);
-  const short = exhaustive ? full : new Float32Array(workerData.short);
-  const shortNorms = exhaustive ? fullNorms : new Float32Array(workerData.shortNorms);
-  const size = exhaustive ? DIM : PROJECTED;
-  const position = new Float64Array(workerData.position); // lat, lon per panorama, NaN if unknown
+  const short = new Float32Array(workerData.short);
+  const shortNorms = new Float32Array(workerData.shortNorms);
+  const clip = workerData.clip ? new Float32Array(workerData.clip) : null;
+  const city = new Int32Array(workerData.city);
   const next = new Int32Array(workerData.next);
   const outCost = new Float32Array(workerData.outCost);
   const outA = new Uint8Array(workerData.outA);
   const outB = new Uint8Array(workerData.outB);
 
-  const RAD = Math.PI / 180;
-  function allowed(a, b) {
-    if (allowAll) return true;
-    const latA = position[a * 2], latB = position[b * 2];
-    const knownA = !Number.isNaN(latA), knownB = !Number.isNaN(latB);
-    if (!knownA || !knownB) return knownA || knownB;
-    const dLat = (latB - latA) * RAD;
-    const dLon = (position[b * 2 + 1] - position[a * 2 + 1]) * RAD;
-    const h = Math.sin(dLat / 2) ** 2 + Math.cos(latA * RAD) * Math.cos(latB * RAD) * Math.sin(dLon / 2) ** 2;
-    return 2 * 6371 * Math.asin(Math.sqrt(h)) >= MIN_KM;
-  }
+  // CLIP view nearest each seam heading.
+  const viewOf = Uint8Array.from({ length: HEADINGS }, (_, h) => Math.round((h * CELL_DEG) / (360 / CLIP_VIEWS)) % CLIP_VIEWS);
+  const unlike = new Float32Array(CLIP_VIEWS * CLIP_VIEWS); // 1 - similarity, per pair of views
+  const shortWeight = 2 * DIM * TYPICAL_RMS * CLIP_WEIGHT;
 
   function exact(a, ha, b, hb) {
     const oa = (a * HEADINGS + ha) * DIM;
@@ -100,16 +98,29 @@ if (!isMainThread) {
 
   for (let a = Atomics.add(next, 0, 1); a < n; a = Atomics.add(next, 0, 1)) {
     for (let b = a + 1; b < n; b++) {
-      if (!allowed(a, b)) continue; // stays Infinity
+      if (city[a] === city[b]) continue; // stays Infinity
+      if (clip) {
+        for (let va = 0; va < CLIP_VIEWS; va++) {
+          const oa = (a * CLIP_VIEWS + va) * CLIP_DIM;
+          for (let vb = 0; vb < CLIP_VIEWS; vb++) {
+            const ob = (b * CLIP_VIEWS + vb) * CLIP_DIM;
+            let dot = 0;
+            for (let d = 0; d < CLIP_DIM; d++) dot += clip[oa + d] * clip[ob + d];
+            unlike[va * CLIP_VIEWS + vb] = 1 - dot;
+          }
+        }
+      }
       listCost.fill(Infinity);
       for (let ha = 0; ha < HEADINGS; ha++) {
-        const oa = (a * HEADINGS + ha) * size;
+        const oa = (a * HEADINGS + ha) * PROJECTED;
         const na = shortNorms[a * HEADINGS + ha];
+        if (na === Infinity) continue;
+        const row = viewOf[ha] * CLIP_VIEWS;
         for (let hb = 0; hb < HEADINGS; hb++) {
-          const ob = (b * HEADINGS + hb) * size;
+          const ob = (b * HEADINGS + hb) * PROJECTED;
           let dot = 0;
-          for (let d = 0; d < size; d++) dot += short[oa + d] * short[ob + d];
-          const cost = na + shortNorms[b * HEADINGS + hb] - 2 * dot;
+          for (let d = 0; d < PROJECTED; d++) dot += short[oa + d] * short[ob + d];
+          const cost = na + shortNorms[b * HEADINGS + hb] - 2 * dot + shortWeight * unlike[row + viewOf[hb]];
           if (cost < listCost[SHORTLIST - 1]) {
             let i = SHORTLIST - 1;
             for (; i > 0 && listCost[i - 1] > cost; i--) {
@@ -124,12 +135,12 @@ if (!isMainThread) {
         }
       }
       let bestCost = Infinity, bestA = 0, bestB = 0;
-      for (let i = 0; i < (exhaustive ? 1 : SHORTLIST); i++) {
-        const cost = exhaustive ? listCost[i] : exact(a, listA[i], b, listB[i]);
+      for (let i = 0; i < SHORTLIST && listCost[i] < Infinity; i++) {
+        const rms = Math.sqrt(Math.max(exact(a, listA[i], b, listB[i]), 0) / DIM);
+        const cost = rms + CLIP_WEIGHT * unlike[viewOf[listA[i]] * CLIP_VIEWS + viewOf[listB[i]]];
         if (cost < bestCost) [bestCost, bestA, bestB] = [cost, listA[i], listB[i]];
       }
-      const rms = Math.sqrt(Math.max(bestCost, 0) / DIM);
-      outCost[a * n + b] = outCost[b * n + a] = rms;
+      outCost[a * n + b] = outCost[b * n + a] = bestCost;
       outA[a * n + b] = outB[b * n + a] = bestA; // heading in the row's panorama
       outB[a * n + b] = outA[b * n + a] = bestB; // heading in the column's panorama
     }
@@ -141,7 +152,7 @@ if (!isMainThread) {
 // ---- main ------------------------------------------------------------------
 
 const { default: sharp } = await import('sharp');
-const { placeholderPosition } = await import('./placeholders.mjs');
+const { TIME_ZONES } = await import('./landmarks.mjs');
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const panosFile = path.join(root, 'public', 'panos.json');
@@ -150,7 +161,6 @@ if (!fs.existsSync(panosFile)) {
   process.exit(1);
 }
 const everyPano = JSON.parse(fs.readFileSync(panosFile, 'utf8'));
-const exhaustive = process.argv.includes('--exhaustive');
 const threads = Math.max(1, Math.min(os.availableParallelism() - 1, 12));
 
 // Mean of each channel in every 4 x 4 degree cell of the band of rows used.
@@ -285,18 +295,19 @@ await Promise.all(
     for (let p = read++; p < everyPano.length; p = read++) everyCells[p] = await cellFeatures(everyPano[p].id);
   })
 );
-const dropped = { 'without a position': 0, tilted: 0, 'partly black': 0, dark: 0, 'blurred or featureless': 0 };
-// Once some panoramas have real positions, ones without (the Metropolis
-// subset, until its coordinates arrive) cannot be placed on the map or kept
-// apart from their neighbours, so they stay out of the route.
-const isPlaced = (pano) => !pano.placeholder && Number.isFinite(pano.lat) && Number.isFinite(pano.lon);
-const somePlaced = everyPano.some(isPlaced);
+const clipDir = path.join(root, 'data', 'clip');
+const haveClip = fs.existsSync(path.join(clipDir, 'scores.json'));
+const scores = haveClip ? JSON.parse(fs.readFileSync(path.join(clipDir, 'scores.json'), 'utf8')) : {};
+if (!haveClip) console.log('  No CLIP data (run "npm run embed"): choosing and matching on pixels only.');
+
+const dropped = { 'without a position': 0, 'partly black': 0, dark: 0, 'blurred or featureless': 0, 'unappealing': 0, 'over the limit for their city': 0, 'in a city with too few left': 0 };
+const isPlaced = (pano) => !pano.placeholder && Number.isFinite(pano.lat) && Number.isFinite(pano.lon) && pano.place;
 const keep = everyPano.map((pano, p) => {
-  if (somePlaced && !isPlaced(pano)) return dropped['without a position']++, false;
+  if (!isPlaced(pano)) return dropped['without a position']++, false;
   const { black, brightness } = bandQuality(everyCells[p]);
-  if (pano.tilt > MAX_TILT) return dropped.tilted++, false;
   if (black > MAX_BLACK) return dropped['partly black']++, false;
   if (brightness < MIN_BRIGHTNESS) return dropped.dark++, false;
+  if (haveClip && !(scores[pano.id]?.appeal >= MIN_APPEAL)) return dropped.unappealing++, false;
   return true;
 });
 // Sharpness needs a larger copy of the image, so it is only measured for the
@@ -312,12 +323,23 @@ await Promise.all(
     }
   })
 );
+// The most appealing MAX_PER_CITY of each city; cities left with too few are dropped.
+const appeal = (pano) => scores[pano.id]?.appeal ?? 0.5;
+{
+  const byCity = new Map();
+  everyPano.forEach((pano, p) => keep[p] && (byCity.get(pano.place) ?? byCity.set(pano.place, []).get(pano.place)).push(p));
+  for (const members of byCity.values()) {
+    members.sort((x, y) => appeal(everyPano[y]) - appeal(everyPano[x]));
+    for (const p of members.splice(MAX_PER_CITY)) (keep[p] = false), dropped['over the limit for their city']++;
+    if (members.length < MIN_CITY_PANOS) for (const p of members) (keep[p] = false), dropped['in a city with too few left']++;
+  }
+}
 const panos = everyPano.filter((_, p) => keep[p]);
 const panoCells = everyCells.filter((_, p) => keep[p]);
 const n = panos.length;
 console.log(
   `  done in ${lap()}. Using ${n}; left out ` +
-    Object.entries(dropped).map(([why, count]) => `${count} ${why}`).join(', ') + '.'
+    Object.entries(dropped).filter(([, count]) => count).map(([why, count]) => `${count} ${why}`).join(', ') + '.'
 );
 
 const shared = (Type, length) => new Type(new SharedArrayBuffer(length * Type.BYTES_PER_ELEMENT));
@@ -359,36 +381,39 @@ console.log(`Describing ${n} panoramas (${HEADINGS} headings each)…`);
 }
 console.log(`  done in ${lap()}`);
 
-const position = shared(Float64Array, n * 2).fill(NaN);
-panos.forEach((pano, i) => {
-  if (!pano.placeholder && Number.isFinite(pano.lat) && Number.isFinite(pano.lon)) position.set([pano.lat, pano.lon], i * 2);
-});
-const located = panos.filter((_, i) => !Number.isNaN(position[i * 2])).length;
-const allowAll = located === 0;
+const cityNames = [...new Set(panos.map((p) => p.place))];
+const city = shared(Int32Array, n);
+panos.forEach((pano, i) => (city[i] = cityNames.indexOf(pano.place)));
+
+let clip = null;
+if (haveClip) {
+  const ids = JSON.parse(fs.readFileSync(path.join(clipDir, 'ids.json'), 'utf8'));
+  const at = new Map(ids.map((id, i) => [id, i]));
+  const bytes = fs.readFileSync(path.join(clipDir, 'views.f32'));
+  const all = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  const stride = CLIP_VIEWS * CLIP_DIM;
+  clip = shared(Float32Array, n * stride);
+  panos.forEach((pano, i) => clip.set(all.subarray(at.get(pano.id) * stride, (at.get(pano.id) + 1) * stride), i * stride));
+}
 
 const outCost = shared(Float32Array, n * n).fill(Infinity);
 const outA = shared(Uint8Array, n * n);
 const outB = shared(Uint8Array, n * n);
 const next = shared(Int32Array, 1);
 
-console.log(
-  `Searching ${(n * (n - 1)) / 2} pairs x ${HEADINGS * HEADINGS} seams on ${threads} threads` +
-    (exhaustive ? ' (exhaustive)' : '') +
-    (allowAll ? '' : `; ${located} panoramas have positions, pairs under ${MIN_KM} km apart are excluded`) +
-    '…'
-);
+console.log(`Searching ${(n * (n - 1)) / 2} pairs x ${HEADINGS * HEADINGS} seams on ${threads} threads, ${cityNames.length} cities…`);
 let rows = 0;
 await Promise.all(
   Array.from({ length: threads }, () =>
     new Promise((resolve, reject) => {
       const worker = new Worker(fileURLToPath(import.meta.url), {
         workerData: {
-          n, exhaustive, allowAll,
+          n,
           full: full.buffer, fullNorms: fullNorms.buffer, short: short.buffer, shortNorms: shortNorms.buffer,
-          position: position.buffer, next: next.buffer, outCost: outCost.buffer, outA: outA.buffer, outB: outB.buffer,
+          clip: clip?.buffer, city: city.buffer, next: next.buffer, outCost: outCost.buffer, outA: outA.buffer, outB: outB.buffer,
         },
       });
-      worker.on('message', () => process.stdout.write(`\r${++rows}/${n}`));
+      worker.on('message', () => ++rows % 50 === 0 && process.stdout.write(`\r${rows}/${n}`));
       worker.on('error', reject);
       worker.on('exit', resolve);
     })
@@ -396,75 +421,71 @@ await Promise.all(
 );
 console.log(`\n  done in ${lap()}`);
 
-// ---- order the panoramas into a loop ---------------------------------------
-
-const cost = (a, b) => outCost[a * n + b];
-const loopCost = (tour) => tour.reduce((sum, a, i) => sum + cost(a, tour[(i + 1) % n]), 0);
-
-// Start from the single best seam and keep stepping to the closest unvisited
-// panorama, then untangle the loop with 2-opt swaps.
-let start = 0;
-for (let i = 0; i < n * n; i++) if (outCost[i] < outCost[start]) start = i;
-start = Math.floor(start / n);
-
-const tour = [start];
-const visited = new Uint8Array(n);
-visited[start] = 1;
-while (tour.length < n) {
-  const here = tour[tour.length - 1];
-  let nearest = -1;
-  for (let c = 0; c < n; c++) if (!visited[c] && (nearest === -1 || cost(here, c) < cost(here, nearest))) nearest = c;
-  tour.push(nearest);
-  visited[nearest] = 1;
-}
-const greedyCost = loopCost(tour);
-
-const deadline = Date.now() + 120_000;
-for (let improved = true; improved && Date.now() < deadline; ) {
-  improved = false;
-  for (let i = 0; i < n - 1; i++) {
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      const a = tour[i], b = tour[i + 1], c = tour[j], d = tour[(j + 1) % n];
-      if (cost(a, c) + cost(b, d) < cost(a, b) + cost(c, d) - 1e-7) {
-        for (let lo = i + 1, hi = j; lo < hi; lo++, hi--) [tour[lo], tour[hi]] = [tour[hi], tour[lo]];
-        improved = true;
-      }
-    }
-  }
-}
-console.log(`Ordered the loop in ${lap()}`);
-
-// ---- report and write -------------------------------------------------------
+// ---- keep each panorama's best seam to every other city ---------------------
 
 const headingDeg = (h) => h * CELL_DEG - 180; // 0 is the centre of the image
-const stops = tour.map((a, i) => {
-  const b = tour[(i + 1) % n];
+const edgeStart = [0];
+const edgeTo = [], edgeExit = [], edgeEntry = [], edgeCost = [];
+for (let a = 0; a < n; a++) {
+  const best = new Int32Array(cityNames.length).fill(-1);
+  for (let b = 0; b < n; b++) {
+    const c = outCost[a * n + b];
+    if (c === Infinity) continue;
+    if (best[city[b]] === -1 || c < outCost[a * n + best[city[b]]]) best[city[b]] = b;
+  }
+  for (const b of best) {
+    if (b === -1) continue;
+    edgeTo.push(b);
+    edgeExit.push(headingDeg(outA[a * n + b]));
+    edgeEntry.push(headingDeg(outB[a * n + b]));
+    edgeCost.push(Math.round(outCost[a * n + b] * 10000));
+  }
+  edgeStart.push(edgeTo.length);
+}
+
+const cities = cityNames.map((name, c) => {
+  const members = panos.map((_, i) => i).filter((i) => city[i] === c);
+  const mean = (key) => members.reduce((sum, i) => sum + panos[i][key], 0) / members.length;
+  // The face of the city: its most appealing panorama, a landmark if it has one.
+  const rank = (i) => appeal(panos[i]) + (panos[i].landmark ? 0.2 : 0);
+  const hero = members.reduce((x, y) => (rank(y) > rank(x) ? y : x));
+  return { name, lat: Number(mean('lat').toFixed(4)), lon: Number(mean('lon').toFixed(4)), tz: TIME_ZONES[name] ?? null, count: members.length, hero };
+});
+
+const nodes = panos.map((pano, i) => {
+  const score = scores[pano.id];
   return {
-    id: panos[a].id,
-    exit: headingDeg(outA[a * n + b]), // seam heading in this panorama
-    entry: headingDeg(outB[a * n + b]), // the same seam's heading in the next panorama
-    cost: Number(cost(a, b).toFixed(4)),
+    id: pano.id,
+    city: city[i],
+    lat: Number(pano.lat.toFixed(6)),
+    lon: Number(pano.lon.toFixed(6)),
+    heading: pano.heading,
+    ...(pano.landmark ? { landmark: pano.landmark, landmarkBearing: pano.landmarkBearing, landmarkMetres: pano.landmarkMetres } : {}),
+    credit: pano.credit,
+    captured: pano.captured,
+    appeal: Number(appeal(pano).toFixed(3)),
+    // Heading (degrees from the image centre) of the panorama's best view.
+    best: score ? score.best * (360 / CLIP_VIEWS) - 180 : 0,
   };
 });
 
-const sorted = stops.map((s) => s.cost).sort((x, y) => x - y);
-const unusable = sorted.filter((c) => !Number.isFinite(c)).length;
-console.log(`Mean seam difference (lower is better):`);
-console.log(`  matched route (greedy)       ${(greedyCost / n).toFixed(4)}`);
-console.log(`  matched route (after 2-opt)  ${(loopCost(tour) / n).toFixed(4)}`);
-console.log(`  best ${sorted[0]}, median ${sorted[n >> 1]}, worst ${sorted[n - 1]}`);
-if (unusable) console.log(`  WARNING: ${unusable} seams join pairs that were not allowed to match.`);
+const sorted = [...edgeCost].sort((x, y) => x - y).map((c) => c / 10000);
+console.log(`${edgeTo.length} seams kept. Cost (lower is better): best ${sorted[0]}, median ${sorted[sorted.length >> 1]}, worst ${sorted[sorted.length - 1]}`);
+console.log(cities.map((c) => `${c.name} ${c.count}`).join(', '));
 
 fs.writeFileSync(
-  path.join(root, 'public', 'route.json'),
-  JSON.stringify({ measure: 'seam-strip RMS difference, lower is better', stripDegrees: STRIP_CELLS * CELL_DEG, leftOut: dropped, stops }, null, 1)
+  path.join(root, 'public', 'graph.json'),
+  JSON.stringify({
+    measure: `seam-strip RMS difference + ${CLIP_WEIGHT} x (1 - CLIP similarity); stored x 10000, lower is better`,
+    stripDegrees: STRIP_CELLS * CELL_DEG,
+    leftOut: dropped,
+    cities,
+    nodes,
+    edgeStart,
+    edgeTo,
+    edgeExit,
+    edgeEntry,
+    edgeCost,
+  })
 );
-
-// Placeholder positions follow the route so the made-up cities change in
-// blocks along the journey instead of at random.
-if (allowAll && panos.some((p) => p.placeholder)) {
-  tour.forEach((index, i) => Object.assign(panos[index], placeholderPosition(i, n)));
-  fs.writeFileSync(panosFile, JSON.stringify(everyPano, null, 1));
-}
-console.log(`Wrote public/route.json (${n} stops).`);
+console.log(`Wrote public/graph.json (${n} panoramas, ${cities.length} cities).`);

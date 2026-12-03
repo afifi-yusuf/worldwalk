@@ -10,11 +10,11 @@ Course staff and classmates in Berkeley CS 280A watching a live demo or a short 
 
 ## Product Purpose
 
-worldwalk is an interactive 360° viewer in which turning your view carries you from one place to another: panoramas are joined where they look alike, so rotation never returns to its start. The demo succeeds when a viewer understands "turning is travelling" within ten seconds, without narration, and wants to keep turning.
+worldwalk is an interactive 360° viewer in which turning your view carries you from one place to another: street panoramas from famous places are joined where they look alike. You choose a start and a destination on a globe, a route is found through the graph of joins, and you travel it by turning. The demo succeeds when a viewer understands "turning is travelling" within ten seconds, without narration, and wants to pick another trip.
 
 ## Brand Personality
 
-Cinematic, quiet, precise. The photographs are the hero and the interface behaves like the titles and instruments of a film: present when needed, otherwise out of the way. The emotional goal is wonder at arriving somewhere new, backed by confidence that this is real imagery and real technique.
+Cinematic, playful, precise: a travel toy with the manners of a film. The photographs are the hero; the interface borrows the plain confidence of airport signage and adds the small pleasures of a trip (a plane on the globe, the local time, the distance flown). The emotional goal is wonder at arriving somewhere new, backed by confidence that this is real imagery and real technique.
 
 ## Anti-references
 
@@ -27,7 +27,7 @@ Cinematic, quiet, precise. The photographs are the hero and the interface behave
 
 1. The scene is the interface: nothing covers the panorama unless it helps you travel.
 2. Teach by doing: the first drag should explain the idea better than any text.
-3. Show the journey: always answer where am I, where was I, and what comes next.
+3. Show the journey: always answer where am I, where was I, what comes next and which way to turn.
 4. Tuning is backstage: research controls exist, one keystroke away, never on stage.
 5. Honesty about the data: placeholder or missing information is labelled as such.
 
