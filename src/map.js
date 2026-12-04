@@ -153,7 +153,8 @@ export async function initMap(graph, { onPickCity }) {
       }
       if (planLine) {
         const lap = 3500 + planLine.length * 28;
-        const along = (((now - planStarted) % lap) / lap) * (planLine.length - 1);
+        // A frame's timestamp can be slightly earlier than the moment the plan was set.
+        const along = ((Math.max(0, now - planStarted) % lap) / lap) * (planLine.length - 1);
         const i = Math.min(Math.floor(along), planLine.length - 2);
         const f = along - i;
         const here = [lerp(planLine[i][0], planLine[i + 1][0], f), lerp(planLine[i][1], planLine[i + 1][1], f)];

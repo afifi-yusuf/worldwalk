@@ -352,6 +352,14 @@ const ui = {
   cut: $('cut'),
 };
 
+function stored(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null; // private windows may refuse storage
+  }
+}
+
 const cityOf = (pano) => graph.cities[pano.city];
 // A panorama is only named after its landmark when it is close enough to see it.
 const landmarkOf = (pano) => (pano.landmark && pano.landmarkMetres <= 320 ? pano.landmark : '');
@@ -791,6 +799,8 @@ function showBackdrop(cityIndex) {
 function begin(trip) {
   // The address names the trip, so it can be shared or reloaded.
   const names = new URLSearchParams({ from: graph.cities[trip.from].name, to: graph.cities[trip.to].name });
+  const chosen = document.querySelector('fieldset[data-search] input:checked')?.value;
+  if (chosen && chosen !== 'both') names.set('search', chosen);
   history.replaceState(null, '', `?${names}`);
   throughBlack(async () => {
     journey = trip;
@@ -815,15 +825,20 @@ async function start() {
     ui.status.textContent = 'No journey graph found. Run "npm run prepare-data", "npm run embed" and "npm run build-graph", then reload.';
     return;
   }
-  planner = createPlanner(graph);
+  // The graph holds one set of seams per way of scoring them. `search` says
+  // which is in use; the panoramas are the same in all of them.
+  const SEARCHES = { both: 'Both', clip: 'CLIP', dino: 'DINO', pixels: 'Pixels' };
+  const available = Object.keys(SEARCHES).filter((name) => graph.modes?.[name]);
+  const planners = new Map();
+  const plannerFor = (name) => {
+    if (!planners.has(name)) planners.set(name, createPlanner(graph.modes ? { ...graph, ...graph.modes[name] } : graph));
+    return planners.get(name);
+  };
+  const wantedSearch = new URLSearchParams(location.search).get('search') ?? stored('worldwalk.search');
+  let search = available.includes(wantedSearch) ? wantedSearch : available[0];
+  planner = plannerFor(search);
 
-  let remembered = 0;
-  try {
-    remembered = Math.max(0, LOOKS.findIndex((look) => look.name === localStorage.getItem('worldwalk.look')));
-  } catch {
-    // No storage: start on the default look.
-  }
-  setLook(remembered);
+  setLook(Math.max(0, LOOKS.findIndex((look) => look.name === stored('worldwalk.look'))));
 
   const featured = Math.floor(Math.random() * graph.cities.length);
   showBackdrop(featured);
@@ -834,7 +849,7 @@ async function start() {
   let backdropCity = featured;
   const planning = initPlanner({
     graph,
-    planner,
+    planner: { plan: (...args) => planner.plan(...args) },
     thumb: (node) => `${PANO_BASE}/thumbs/${graph.nodes[node].id}.jpg`,
     onPreview: (trip, fromCity) => {
       // The backdrop is the chosen start city (unless you are standing somewhere already).
@@ -861,6 +876,46 @@ async function start() {
   });
   $('onward').addEventListener('click', () => replan(true));
   $('stay').addEventListener('click', () => (ui.arrival.hidden = true));
+
+  // Choosing how seams are matched: the same control in the planner and in
+  // the tuning drawer. On a journey it re-plans the same trip with the new seams.
+  const searchRadios = [];
+  document.querySelectorAll('fieldset[data-search]').forEach((fieldset, index) => {
+    if (available.length < 2) return;
+    const legend = document.createElement('legend');
+    legend.textContent = 'Match streets by';
+    fieldset.append(legend);
+    for (const name of available) {
+      const label = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = `search${index}`;
+      radio.value = name;
+      radio.checked = name === search;
+      const text = document.createElement('span');
+      text.textContent = SEARCHES[name];
+      label.append(radio, text);
+      fieldset.append(label);
+      searchRadios.push(radio);
+      radio.addEventListener('change', () => {
+        if (!radio.checked || name === search) return;
+        search = name;
+        planner = plannerFor(search);
+        searchRadios.forEach((other) => (other.checked = other.value === search));
+        try {
+          localStorage.setItem('worldwalk.search', search);
+        } catch {
+          // Not remembered, that is all.
+        }
+        if (mode === 'travel' && journey) {
+          const trip = planner.plan(journey.from, journey.to);
+          if (trip) begin(trip);
+        } else {
+          planning.refresh();
+        }
+      });
+    }
+  });
 
   // A link such as ?from=Paris&to=Kyoto opens straight into that trip.
   const asked = new URLSearchParams(location.search);

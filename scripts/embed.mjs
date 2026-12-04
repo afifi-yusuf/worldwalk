@@ -1,31 +1,45 @@
-// Looks at every panorama with CLIP (a pretrained image-and-text model) so the
-// route builder knows what each direction shows, not just its pixels.
+// Looks at every panorama with two pretrained models, so the graph builder
+// knows what each direction shows, not just its pixels.
 //
 // Each panorama is cut into VIEWS ordinary perspective views, one every 30
-// degrees. Each view gets:
+// degrees.
+//
+// CLIP (image and text) gives each view:
 //   - an embedding: two views with similar embeddings show the same kind of
-//     scene, which the seam search uses alongside its pixel comparison;
+//     scene;
 //   - an appeal score: how much more the view resembles the GOOD phrases
 //     below than the BAD ones. That is what keeps landmarks and handsome
 //     streets in and car roofs, walls and motorways out.
 //
-//   data/clip/ids.json, views.f32   embeddings, [panorama][view][512]
+// DINOv2 (image only, strong on structure and layout) gives each possible
+// seam heading a descriptor: the mean of the model's patch features inside the
+// strip a seam there would cover. Two strips with similar descriptors hold the
+// same kind of structure at the same place, which is what a seam needs.
+//
+//   data/clip/ids.json, views.f32   CLIP embeddings, [panorama][view][512]
 //   data/clip/scores.json           per panorama: appeal of each view, best view
+//   data/dino/ids.json, seams.i8    DINOv2 strip descriptors, [panorama][slot][384], scaled to -127..127
 //   public/panos/thumbs/<id>.jpg    replaced by the best view
 //
-// Runs on the CPU; the model (about 350 MB) is fetched from Hugging Face the
-// first time. Embeddings are kept, so a rerun only does new panoramas, and
-// changing the phrases only costs a second or two.
+// Runs on the CPU; the models (about 350 MB and 90 MB) are fetched from
+// Hugging Face the first time. Embeddings are kept, so a rerun only does new
+// panoramas, and changing the phrases only costs a second or two.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { AutoTokenizer, CLIPTextModelWithProjection, CLIPVisionModelWithProjection, Tensor } from '@huggingface/transformers';
+import { AutoModel, AutoTokenizer, CLIPTextModelWithProjection, CLIPVisionModelWithProjection, Tensor } from '@huggingface/transformers';
 
 export const VIEWS = 12;
 export const DIM = 512;
 const MODEL = 'Xenova/clip-vit-base-patch32';
+const DINO_MODEL = 'Xenova/dinov2-small';
+export const DINO_DIM = 384;
+export const DINO_SLOTS = 45; // one seam heading every 8 degrees
+const DINO_GRID = 16; // patches per side at 224 pixels
+const STRIP_HALF = 12; // degrees either side of the seam, as in build-graph
+const DINO_ROWS = [2, 12]; // patch rows used: about 30 degrees up to 20 down
 const SIZE = 224;
 const VIEW_FOV = 80; // degrees, horizontal and vertical
 const SRC_W = 1536, SRC_H = 768;
@@ -102,6 +116,18 @@ function renderView(src, lonDeg, fovDeg, width, height, out, write) {
 
 const MEAN = [0.48145466, 0.4578275, 0.40821073];
 const STD = [0.26862954, 0.26130258, 0.27577711];
+const DINO_MEAN = [0.485, 0.456, 0.406];
+const DINO_STD = [0.229, 0.224, 0.225];
+
+const source = (root, id) => sharp(path.join(root, 'public', 'panos', `${id}.jpg`)).resize(SRC_W, SRC_H, { fit: 'fill' }).removeAlpha().raw().toBuffer();
+// Writes one pixel of a view into a [3, SIZE, SIZE] slice of a batch tensor.
+const tensorWriter = (offset, mean, std) => (out, x, y, r, g, b) => {
+  const plane = SIZE * SIZE;
+  const i = y * SIZE + x;
+  out[offset + i] = (r / 255 - mean[0]) / std[0];
+  out[offset + plane + i] = (g / 255 - mean[1]) / std[1];
+  out[offset + 2 * plane + i] = (b / 255 - mean[2]) / std[2];
+};
 
 async function main() {
   const panos = JSON.parse(fs.readFileSync(path.join(root, 'public', 'panos.json'), 'utf8'));
@@ -167,6 +193,87 @@ async function main() {
       if (done % 400 < BATCH_PANOS) save();
     }
     save();
+  }
+
+  // ---- DINOv2 strip descriptors (kept between runs) ----
+  {
+    const dinoDir = path.join(root, 'data', 'dino');
+    fs.mkdirSync(dinoDir, { recursive: true });
+    const dinoIds = path.join(dinoDir, 'ids.json');
+    const dinoFile = path.join(dinoDir, 'seams.i8');
+    const each = DINO_SLOTS * DINO_DIM;
+    const have = new Map(); // id -> Int8Array(each)
+    if (fs.existsSync(dinoIds) && fs.existsSync(dinoFile)) {
+      const ids = JSON.parse(fs.readFileSync(dinoIds, 'utf8'));
+      const bytes = fs.readFileSync(dinoFile);
+      const all = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      ids.forEach((id, i) => have.set(id, all.slice(i * each, (i + 1) * each)));
+    }
+    const saveDino = () => {
+      const ids = [...have.keys()];
+      const all = new Int8Array(ids.length * each);
+      ids.forEach((id, i) => all.set(have.get(id), i * each));
+      fs.writeFileSync(dinoFile + '.part', Buffer.from(all.buffer));
+      fs.renameSync(dinoFile + '.part', dinoFile);
+      fs.writeFileSync(dinoIds, JSON.stringify(ids));
+    };
+
+    // For every seam slot: which view it falls in, and which patch columns of
+    // that view lie inside the strip around it.
+    const slots = Array.from({ length: DINO_SLOTS }, (_, slot) => {
+      const heading = slot * (360 / DINO_SLOTS) - 180;
+      const view = Math.round((heading + 180) / (360 / VIEWS)) % VIEWS;
+      const offset = ((heading - viewHeading(view) + 540) % 360) - 180;
+      const columns = [];
+      for (let c = 0; c < DINO_GRID; c++) {
+        const angle = (Math.atan((((c + 0.5) / DINO_GRID) * 2 - 1) * Math.tan((VIEW_FOV * Math.PI) / 360)) * 180) / Math.PI;
+        if (Math.abs(angle - offset) <= STRIP_HALF) columns.push(c);
+      }
+      return { view, columns };
+    });
+
+    const dinoTodo = panos.filter((p) => !have.has(p.id) && fs.existsSync(path.join(root, 'public', 'panos', `${p.id}.jpg`)));
+    console.log(`DINOv2: ${dinoTodo.length} to embed`);
+    if (dinoTodo.length) {
+      const dino = await AutoModel.from_pretrained(DINO_MODEL, { dtype: 'fp32' });
+      const started = Date.now();
+      const plane = SIZE * SIZE;
+      const tokens = 1 + DINO_GRID * DINO_GRID;
+      for (let at = 0; at < dinoTodo.length; at += BATCH_PANOS) {
+        const batch = dinoTodo.slice(at, at + BATCH_PANOS);
+        const sources = await Promise.all(batch.map((p) => source(root, p.id)));
+        const pixels = new Float32Array(batch.length * VIEWS * 3 * plane);
+        sources.forEach((src, b) => {
+          for (let v = 0; v < VIEWS; v++) renderView(src, viewHeading(v), VIEW_FOV, SIZE, SIZE, pixels, tensorWriter((b * VIEWS + v) * 3 * plane, DINO_MEAN, DINO_STD));
+        });
+        const { last_hidden_state: hidden } = await dino({ pixel_values: new Tensor('float32', pixels, [batch.length * VIEWS, 3, SIZE, SIZE]) });
+        if (hidden.dims[1] !== tokens || hidden.dims[2] !== DINO_DIM) throw new Error(`Unexpected DINOv2 output shape ${hidden.dims}`);
+        const data = hidden.data;
+        batch.forEach((p, b) => {
+          const mine = new Int8Array(each);
+          const sum = new Float32Array(DINO_DIM);
+          slots.forEach(({ view, columns }, slot) => {
+            sum.fill(0);
+            for (let r = DINO_ROWS[0]; r < DINO_ROWS[1]; r++) {
+              for (const c of columns) {
+                const from = ((b * VIEWS + view) * tokens + 1 + r * DINO_GRID + c) * DINO_DIM; // token 0 is the class token
+                for (let d = 0; d < DINO_DIM; d++) sum[d] += data[from + d];
+              }
+            }
+            let norm = 0;
+            for (let d = 0; d < DINO_DIM; d++) norm += sum[d] * sum[d];
+            norm = Math.sqrt(norm) || 1;
+            // A unit vector's components are small, so they are stretched to use the 8 bits.
+            for (let d = 0; d < DINO_DIM; d++) mine[slot * DINO_DIM + d] = Math.max(-127, Math.min(127, Math.round((sum[d] / norm) * 127 * 8)));
+          });
+          have.set(p.id, mine);
+        });
+        const done = Math.min(at + BATCH_PANOS, dinoTodo.length);
+        if (done % 100 < BATCH_PANOS || done === dinoTodo.length) console.log(`  ${done}/${dinoTodo.length}  (${(done / ((Date.now() - started) / 1000)).toFixed(1)} panoramas/s)`);
+        if (done % 400 < BATCH_PANOS) saveDino();
+      }
+      saveDino();
+    }
   }
 
   // ---- appeal of each view ----

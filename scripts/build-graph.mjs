@@ -9,11 +9,17 @@
 //   - pixels: how much the two panoramas differ inside the strip the blend
 //     will cover (STRIP_CELLS wide, centred on the seam), comparing brightness
 //     structure, colour and edges cell by cell;
-//   - content: how unlike the two views centred on the seam are according to
-//     CLIP (scripts/embed.mjs), so a street joins a street and not a wall that
-//     happens to have the same colours.
+//   - content: how unlike the two sides are to a pretrained model
+//     (scripts/embed.mjs), so a street joins a street and not a wall that
+//     happens to have the same colours. Two models are available: CLIP, which
+//     compares the views centred on the seam, and DINOv2, which compares the
+//     patch features inside the seam's strip.
 //
-// The search runs in two stages on all CPU cores: every candidate is first
+// The whole search is run once per MODE (pixels only, CLIP, DINOv2, both), and
+// the viewer can switch between the resulting sets of seams. The same
+// panoramas are used in every mode, so the modes can be compared like for like.
+//
+// Each search runs in two stages on all CPU cores: every candidate is first
 // scored on a short random projection of its pixel descriptor plus the content
 // term, then the few best candidates per pair are re-scored exactly.
 //
@@ -23,7 +29,7 @@
 //   - appealing enough according to CLIP, and at most MAX_PER_CITY per city,
 //     best first, so landmarks and good streets win over car parks.
 //
-// Every panorama keeps its best seam to each other city. Seams inside a city
+// In each mode every panorama keeps its best seam to each other city. Seams inside a city
 // are not kept: every seam in a journey should take you somewhere new.
 //
 // Output: public/graph.json, read by the viewer (src/journey.js plans on it).
@@ -53,6 +59,11 @@ const SHORTLIST = 16; // candidates per pair re-scored exactly
 const CLIP_VIEWS = 12; // must match scripts/embed.mjs
 const CLIP_DIM = 512;
 const CLIP_WEIGHT = 0.15; // cost added per unit of (1 - similarity) between the two views at the seam
+const DINO_SLOTS = 45; // must match scripts/embed.mjs
+const DINO_DIM = 384;
+const DINO_SCALE = (127 * 8) ** 2; // the descriptors are unit vectors stored as bytes
+// What each mode adds to the pixel term: [share of CLIP, share of DINOv2].
+const MODES = { pixels: [0, 0], clip: [1, 0], dino: [0, 1], both: [0.5, 0.5] };
 const TYPICAL_RMS = 0.06; // used to put the content term on the first stage's scale
 const MIN_APPEAL = Number(process.env.MIN_APPEAL ?? 0.5); // CLIP appeal below this is left out
 const MAX_PER_CITY = 70;
@@ -72,17 +83,22 @@ if (!isMainThread) {
   const fullNorms = new Float32Array(workerData.fullNorms);
   const short = new Float32Array(workerData.short);
   const shortNorms = new Float32Array(workerData.shortNorms);
-  const clip = workerData.clip ? new Float32Array(workerData.clip) : null;
+  const clip = workerData.clipWeight ? new Float32Array(workerData.clip) : null;
+  const dino = workerData.dinoWeight ? new Int8Array(workerData.dino) : null;
+  const { clipWeight, dinoWeight } = workerData;
   const city = new Int32Array(workerData.city);
   const next = new Int32Array(workerData.next);
   const outCost = new Float32Array(workerData.outCost);
   const outA = new Uint8Array(workerData.outA);
   const outB = new Uint8Array(workerData.outB);
 
-  // CLIP view nearest each seam heading.
+  // CLIP view and DINOv2 slot nearest each seam heading.
   const viewOf = Uint8Array.from({ length: HEADINGS }, (_, h) => Math.round((h * CELL_DEG) / (360 / CLIP_VIEWS)) % CLIP_VIEWS);
-  const unlike = new Float32Array(CLIP_VIEWS * CLIP_VIEWS); // 1 - similarity, per pair of views
-  const shortWeight = 2 * DIM * TYPICAL_RMS * CLIP_WEIGHT;
+  const slotOf = Uint8Array.from({ length: HEADINGS }, (_, h) => Math.round((h * CELL_DEG) / (360 / DINO_SLOTS)) % DINO_SLOTS);
+  const unlikeClip = new Float32Array(CLIP_VIEWS * CLIP_VIEWS); // 1 - similarity, per pair of views
+  const unlikeDino = new Float32Array(DINO_SLOTS * DINO_SLOTS); // the same, per pair of strips
+  const content = new Float32Array(HEADINGS * HEADINGS); // weighted content cost of every candidate seam
+  const shortScale = 2 * DIM * TYPICAL_RMS; // puts the content cost on the first stage's scale
 
   function exact(a, ha, b, hb) {
     const oa = (a * HEADINGS + ha) * DIM;
@@ -106,7 +122,26 @@ if (!isMainThread) {
             const ob = (b * CLIP_VIEWS + vb) * CLIP_DIM;
             let dot = 0;
             for (let d = 0; d < CLIP_DIM; d++) dot += clip[oa + d] * clip[ob + d];
-            unlike[va * CLIP_VIEWS + vb] = 1 - dot;
+            unlikeClip[va * CLIP_VIEWS + vb] = 1 - dot;
+          }
+        }
+      }
+      if (dino) {
+        for (let sa = 0; sa < DINO_SLOTS; sa++) {
+          const oa = (a * DINO_SLOTS + sa) * DINO_DIM;
+          for (let sb = 0; sb < DINO_SLOTS; sb++) {
+            const ob = (b * DINO_SLOTS + sb) * DINO_DIM;
+            let dot = 0;
+            for (let d = 0; d < DINO_DIM; d++) dot += dino[oa + d] * dino[ob + d];
+            unlikeDino[sa * DINO_SLOTS + sb] = 1 - dot / DINO_SCALE;
+          }
+        }
+      }
+      if (clip || dino) {
+        for (let ha = 0; ha < HEADINGS; ha++) {
+          for (let hb = 0; hb < HEADINGS; hb++) {
+            content[ha * HEADINGS + hb] =
+              clipWeight * unlikeClip[viewOf[ha] * CLIP_VIEWS + viewOf[hb]] + dinoWeight * unlikeDino[slotOf[ha] * DINO_SLOTS + slotOf[hb]];
           }
         }
       }
@@ -115,12 +150,12 @@ if (!isMainThread) {
         const oa = (a * HEADINGS + ha) * PROJECTED;
         const na = shortNorms[a * HEADINGS + ha];
         if (na === Infinity) continue;
-        const row = viewOf[ha] * CLIP_VIEWS;
+        const row = ha * HEADINGS;
         for (let hb = 0; hb < HEADINGS; hb++) {
           const ob = (b * HEADINGS + hb) * PROJECTED;
           let dot = 0;
           for (let d = 0; d < PROJECTED; d++) dot += short[oa + d] * short[ob + d];
-          const cost = na + shortNorms[b * HEADINGS + hb] - 2 * dot + shortWeight * unlike[row + viewOf[hb]];
+          const cost = na + shortNorms[b * HEADINGS + hb] - 2 * dot + shortScale * content[row + hb];
           if (cost < listCost[SHORTLIST - 1]) {
             let i = SHORTLIST - 1;
             for (; i > 0 && listCost[i - 1] > cost; i--) {
@@ -137,7 +172,7 @@ if (!isMainThread) {
       let bestCost = Infinity, bestA = 0, bestB = 0;
       for (let i = 0; i < SHORTLIST && listCost[i] < Infinity; i++) {
         const rms = Math.sqrt(Math.max(exact(a, listA[i], b, listB[i]), 0) / DIM);
-        const cost = rms + CLIP_WEIGHT * unlike[viewOf[listA[i]] * CLIP_VIEWS + viewOf[listB[i]]];
+        const cost = rms + content[listA[i] * HEADINGS + listB[i]];
         if (cost < bestCost) [bestCost, bestA, bestB] = [cost, listA[i], listB[i]];
       }
       outCost[a * n + b] = outCost[b * n + a] = bestCost;
@@ -396,52 +431,121 @@ if (haveClip) {
   panos.forEach((pano, i) => clip.set(all.subarray(at.get(pano.id) * stride, (at.get(pano.id) + 1) * stride), i * stride));
 }
 
-const outCost = shared(Float32Array, n * n).fill(Infinity);
+let dino = null;
+const dinoDir = path.join(root, 'data', 'dino');
+if (fs.existsSync(path.join(dinoDir, 'ids.json'))) {
+  const ids = JSON.parse(fs.readFileSync(path.join(dinoDir, 'ids.json'), 'utf8'));
+  const at = new Map(ids.map((id, i) => [id, i]));
+  if (panos.every((pano) => at.has(pano.id))) {
+    const bytes = fs.readFileSync(path.join(dinoDir, 'seams.i8'));
+    const all = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const stride = DINO_SLOTS * DINO_DIM;
+    dino = shared(Int8Array, n * stride);
+    panos.forEach((pano, i) => dino.set(all.subarray(at.get(pano.id) * stride, (at.get(pano.id) + 1) * stride), i * stride));
+  } else {
+    console.log('  DINOv2 data does not cover every panorama (run "npm run embed"): leaving its modes out.');
+  }
+}
+
+// DINOv2 strip similarities spread differently from CLIP view similarities.
+// Its weight is set so that, over random pairs, both terms vary by the same
+// amount; otherwise "both" would really mean "mostly one of them".
+let dinoWeight = CLIP_WEIGHT;
+if (clip && dino) {
+  let seed = 4242;
+  const rand = (m) => ((seed = (seed * 1664525 + 1013904223) >>> 0) % m);
+  const spread = (values) => {
+    const mean = values.reduce((x, y) => x + y, 0) / values.length;
+    return Math.sqrt(values.reduce((x, y) => x + (y - mean) ** 2, 0) / values.length);
+  };
+  const c = [], d = [];
+  for (let k = 0; k < 4000; k++) {
+    const a = rand(n), b = rand(n);
+    if (a === b) continue;
+    const ca = (a * CLIP_VIEWS + rand(CLIP_VIEWS)) * CLIP_DIM, cb = (b * CLIP_VIEWS + rand(CLIP_VIEWS)) * CLIP_DIM;
+    let dot = 0;
+    for (let i = 0; i < CLIP_DIM; i++) dot += clip[ca + i] * clip[cb + i];
+    c.push(1 - dot);
+    const da = (a * DINO_SLOTS + rand(DINO_SLOTS)) * DINO_DIM, db = (b * DINO_SLOTS + rand(DINO_SLOTS)) * DINO_DIM;
+    dot = 0;
+    for (let i = 0; i < DINO_DIM; i++) dot += dino[da + i] * dino[db + i];
+    d.push(1 - dot / DINO_SCALE);
+  }
+  dinoWeight = Number(((CLIP_WEIGHT * spread(c)) / spread(d)).toFixed(4));
+  console.log(`Content weights: CLIP ${CLIP_WEIGHT}, DINOv2 ${dinoWeight} (spread of 1 - similarity over random pairs: ${spread(c).toFixed(3)} and ${spread(d).toFixed(3)})`);
+}
+
+const outCost = shared(Float32Array, n * n);
 const outA = shared(Uint8Array, n * n);
 const outB = shared(Uint8Array, n * n);
 const next = shared(Int32Array, 1);
-
-console.log(`Searching ${(n * (n - 1)) / 2} pairs x ${HEADINGS * HEADINGS} seams on ${threads} threads, ${cityNames.length} cities…`);
-let rows = 0;
-await Promise.all(
-  Array.from({ length: threads }, () =>
-    new Promise((resolve, reject) => {
-      const worker = new Worker(fileURLToPath(import.meta.url), {
-        workerData: {
-          n,
-          full: full.buffer, fullNorms: fullNorms.buffer, short: short.buffer, shortNorms: shortNorms.buffer,
-          clip: clip?.buffer, city: city.buffer, next: next.buffer, outCost: outCost.buffer, outA: outA.buffer, outB: outB.buffer,
-        },
-      });
-      worker.on('message', () => ++rows % 50 === 0 && process.stdout.write(`\r${rows}/${n}`));
-      worker.on('error', reject);
-      worker.on('exit', resolve);
-    })
-  )
-);
-console.log(`\n  done in ${lap()}`);
-
-// ---- keep each panorama's best seam to every other city ---------------------
-
 const headingDeg = (h) => h * CELL_DEG - 180; // 0 is the centre of the image
-const edgeStart = [0];
-const edgeTo = [], edgeExit = [], edgeEntry = [], edgeCost = [];
-for (let a = 0; a < n; a++) {
-  const best = new Int32Array(cityNames.length).fill(-1);
-  for (let b = 0; b < n; b++) {
-    const c = outCost[a * n + b];
-    if (c === Infinity) continue;
-    if (best[city[b]] === -1 || c < outCost[a * n + best[city[b]]]) best[city[b]] = b;
+
+async function search(clipShare, dinoShare) {
+  outCost.fill(Infinity);
+  next[0] = 0;
+  let rows = 0;
+  await Promise.all(
+    Array.from({ length: threads }, () =>
+      new Promise((resolve, reject) => {
+        const worker = new Worker(fileURLToPath(import.meta.url), {
+          workerData: {
+            n,
+            full: full.buffer, fullNorms: fullNorms.buffer, short: short.buffer, shortNorms: shortNorms.buffer,
+            clip: clip?.buffer, dino: dino?.buffer, clipWeight: clipShare * CLIP_WEIGHT, dinoWeight: dinoShare * dinoWeight,
+            city: city.buffer, next: next.buffer, outCost: outCost.buffer, outA: outA.buffer, outB: outB.buffer,
+          },
+        });
+        worker.on('message', () => ++rows % 50 === 0 && process.stdout.write(`\r${rows}/${n}`));
+        worker.on('error', reject);
+        worker.on('exit', resolve);
+      })
+    )
+  );
+  // Each panorama's best seam to every other city.
+  const edgeStart = [0];
+  const edgeTo = [], edgeExit = [], edgeEntry = [], edgeCost = [];
+  for (let a = 0; a < n; a++) {
+    const best = new Int32Array(cityNames.length).fill(-1);
+    for (let b = 0; b < n; b++) {
+      const c = outCost[a * n + b];
+      if (c === Infinity) continue;
+      if (best[city[b]] === -1 || c < outCost[a * n + best[city[b]]]) best[city[b]] = b;
+    }
+    for (const b of best) {
+      if (b === -1) continue;
+      edgeTo.push(b);
+      edgeExit.push(headingDeg(outA[a * n + b]));
+      edgeEntry.push(headingDeg(outB[a * n + b]));
+      edgeCost.push(Math.round(outCost[a * n + b] * 10000));
+    }
+    edgeStart.push(edgeTo.length);
   }
-  for (const b of best) {
-    if (b === -1) continue;
-    edgeTo.push(b);
-    edgeExit.push(headingDeg(outA[a * n + b]));
-    edgeEntry.push(headingDeg(outB[a * n + b]));
-    edgeCost.push(Math.round(outCost[a * n + b] * 10000));
-  }
-  edgeStart.push(edgeTo.length);
+  return { edgeStart, edgeTo, edgeExit, edgeEntry, edgeCost };
 }
+
+console.log(`${(n * (n - 1)) / 2} pairs x ${HEADINGS * HEADINGS} seams on ${threads} threads, ${cityNames.length} cities.`);
+const modes = {};
+for (const [name, [clipShare, dinoShare]] of Object.entries(MODES)) {
+  if ((clipShare && !clip) || (dinoShare && !dino)) continue;
+  modes[name] = await search(clipShare, dinoShare);
+  const sorted = [...modes[name].edgeCost].sort((x, y) => x - y).map((c) => c / 10000);
+  console.log(`\r  ${name.padEnd(7)} ${modes[name].edgeTo.length} seams in ${lap()}; cost best ${sorted[0]}, median ${sorted[sorted.length >> 1]}, worst ${sorted[sorted.length - 1]}`);
+}
+// How often two modes choose the same seam for the same pair of panoramas.
+const names = Object.keys(modes);
+for (let i = 0; i < names.length; i++) {
+  for (let j = i + 1; j < names.length; j++) {
+    const x = modes[names[i]], y = modes[names[j]];
+    const seen = new Set();
+    for (let a = 0; a < n; a++) for (let e = x.edgeStart[a]; e < x.edgeStart[a + 1]; e++) seen.add(`${a}>${x.edgeTo[e]}@${x.edgeExit[e]},${x.edgeEntry[e]}`);
+    let same = 0;
+    for (let a = 0; a < n; a++) for (let e = y.edgeStart[a]; e < y.edgeStart[a + 1]; e++) if (seen.has(`${a}>${y.edgeTo[e]}@${y.edgeExit[e]},${y.edgeEntry[e]}`)) same++;
+    console.log(`  ${names[i]} and ${names[j]} agree on ${((100 * same) / y.edgeTo.length).toFixed(0)}% of seams`);
+  }
+}
+
+// ---- write -------------------------------------------------------------------
 
 const cities = cityNames.map((name, c) => {
   const members = panos.map((_, i) => i).filter((i) => city[i] === c);
@@ -469,23 +573,19 @@ const nodes = panos.map((pano, i) => {
   };
 });
 
-const sorted = [...edgeCost].sort((x, y) => x - y).map((c) => c / 10000);
-console.log(`${edgeTo.length} seams kept. Cost (lower is better): best ${sorted[0]}, median ${sorted[sorted.length >> 1]}, worst ${sorted[sorted.length - 1]}`);
 console.log(cities.map((c) => `${c.name} ${c.count}`).join(', '));
 
 fs.writeFileSync(
   path.join(root, 'public', 'graph.json'),
   JSON.stringify({
-    measure: `seam-strip RMS difference + ${CLIP_WEIGHT} x (1 - CLIP similarity); stored x 10000, lower is better`,
+    measure: 'seam-strip RMS difference + weighted (1 - model similarity); stored x 10000, lower is better',
+    weights: { clip: CLIP_WEIGHT, dino: dinoWeight },
     stripDegrees: STRIP_CELLS * CELL_DEG,
     leftOut: dropped,
     cities,
     nodes,
-    edgeStart,
-    edgeTo,
-    edgeExit,
-    edgeEntry,
-    edgeCost,
+    // One set of seams per way of scoring them; the viewer picks one.
+    modes,
   })
 );
 console.log(`Wrote public/graph.json (${n} panoramas, ${cities.length} cities).`);

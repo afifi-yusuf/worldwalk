@@ -26,12 +26,12 @@ const BUCKET = 'worldwalk-data';
 // Public address of the bucket, printed by `wrangler r2 bucket dev-url enable`.
 const PUBLIC_URL = 'https://pub-e5f32eeee60c4e7991820d414589e272.r2.dev';
 const LIMIT_GB = 9;
-const PARALLEL = 12;
+const PARALLEL = 5;
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const originals = process.argv.includes('--originals');
 const sentFile = path.join(root, 'data', '.r2-sent'); // one "key<TAB>bytes" line per object in the bucket
-const TYPES = { '.jpg': 'image/jpeg', '.json': 'application/json', '.csv': 'text/csv', '.f32': 'application/octet-stream' };
+const TYPES = { '.jpg': 'image/jpeg', '.json': 'application/json', '.csv': 'text/csv' };
 const typeOf = (file) => TYPES[path.extname(file)] ?? 'application/octet-stream';
 
 // The two sets, as [key in the bucket, file on disk]. `list` is the key of the
@@ -51,6 +51,7 @@ function localSet() {
     ['web/graph.json', path.join(pub, 'graph.json')],
     ['web/panos.csv', path.join(root, 'data', 'mapillary', 'panos.csv')],
     ...['ids.json', 'views.f32', 'scores.json'].map((f) => [`web/clip/${f}`, path.join(root, 'data', 'clip', f)]),
+    ...['ids.json', 'seams.i8'].map((f) => [`web/dino/${f}`, path.join(root, 'data', 'dino', f)]),
     ...panos.map((p) => [`web/panos/${p.id}.jpg`, path.join(pub, 'panos', `${p.id}.jpg`)]),
     // Thumbnails only matter to the viewer, which only shows panoramas in the graph.
     ...graph.nodes.map((n) => [`web/panos/thumbs/${n.id}.jpg`, path.join(pub, 'panos', 'thumbs', `${n.id}.jpg`)]),
@@ -66,6 +67,7 @@ function localSet() {
 function target(key) {
   if (key.startsWith('mapillary/')) return path.join(root, 'data', key);
   if (key.startsWith('web/clip/')) return path.join(root, 'data', 'clip', key.slice('web/clip/'.length));
+  if (key.startsWith('web/dino/')) return path.join(root, 'data', 'dino', key.slice('web/dino/'.length));
   if (key === 'web/panos.csv') return path.join(root, 'data', 'mapillary', 'panos.csv');
   return path.join(root, 'public', key.slice('web/'.length));
 }
@@ -102,7 +104,20 @@ async function pool(items, worker) {
   return failed;
 }
 
-function put(key, file) {
+// Cloudflare's API allows about 1,200 requests per five minutes; when it says
+// "too many", wait and try again.
+async function put(key, file) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await putOnce(key, file);
+    } catch (error) {
+      if (attempt >= 6 || !/429|Too Many|timed out|ECONNRESET|5\d\d/.test(error.message)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20_000 * attempt));
+    }
+  }
+}
+
+function putOnce(key, file) {
   return new Promise((resolve, reject) => {
     const child = spawn('npx', ['wrangler', 'r2', 'object', 'put', `${BUCKET}/${key}`, '--file', file, '--content-type', typeOf(key)], {
       cwd: root,
@@ -110,7 +125,7 @@ function put(key, file) {
     });
     let err = '';
     child.stderr.on('data', (d) => (err += d));
-    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim().split('\n').pop() || `exit ${code}`))));
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim().slice(-600) || `exit ${code}`))));
   });
 }
 

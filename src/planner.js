@@ -145,6 +145,8 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
       el.from.disabled = el.swap.disabled = startNode !== undefined;
       update();
     },
+    // Plan again with whatever is chosen (the seams on offer have changed).
+    refresh: () => update(),
     mapReady(ready) {
       document.body.classList.toggle('hasGlobe', ready);
     },

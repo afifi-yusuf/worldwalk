@@ -620,19 +620,30 @@ kbd {
     transform: translateY(10px);
   }
 }
-#tuning fieldset {
+fieldset.modes {
+  min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
-#tuning legend {
+.modes legend {
   padding: 0;
   margin-bottom: 6px;
+}
+.modes:empty {
+  display: none;
 }
 .modes {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 0 6px;
+  gap: 6px;
+}
+.modes.four {
+  grid-template-columns: repeat(4, 1fr);
+  font-size: 0.9rem;
+}
+.modes.four legend {
+  color: var(--ink-soft);
 }
 .modes legend {
   grid-column: 1 / -1;
