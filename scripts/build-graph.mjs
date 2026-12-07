@@ -39,6 +39,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { workspaceRoot } from './workspace.mjs';
 
 const WIDTH = 720; // analysis resolution: 0.5 degrees per pixel
 const HEIGHT = 360;
@@ -63,10 +64,17 @@ const DINO_SLOTS = 45; // must match scripts/embed.mjs
 const DINO_DIM = 384;
 const DINO_SCALE = (127 * 8) ** 2; // the descriptors are unit vectors stored as bytes
 // What each mode adds to the pixel term: [share of CLIP, share of DINOv2].
-const MODES = { pixels: [0, 0], clip: [1, 0], dino: [0, 1], both: [0.5, 0.5] };
+const ALL_MODES = { pixels: [0, 0], clip: [1, 0], dino: [0, 1], both: [0.5, 0.5] };
+const requestedModes = (process.env.GRAPH_MODES ?? Object.keys(ALL_MODES).join(',')).split(',').map((name) => name.trim()).filter(Boolean);
+for (const name of requestedModes) if (!ALL_MODES[name]) throw new Error(`Unknown graph mode "${name}".`);
+const MODES = Object.fromEntries(requestedModes.map((name) => [name, ALL_MODES[name]]));
 const TYPICAL_RMS = 0.06; // used to put the content term on the first stage's scale
 const MIN_APPEAL = Number(process.env.MIN_APPEAL ?? 0.5); // CLIP appeal below this is left out
-const MAX_PER_CITY = 70;
+const MAX_PER_CITY = Number(process.env.MAX_PER_CITY ?? 70);
+const SELECTION_MODE = process.env.SELECTION_MODE ?? 'appeal';
+if (!['appeal', 'ordinary'].includes(SELECTION_MODE)) throw new Error('SELECTION_MODE must be "appeal" or "ordinary".');
+const GRAPH_FILE = process.env.GRAPH_FILE ?? 'graph.json';
+if (!/^graph(?:-[a-zA-Z0-9_-]+)?\.json$/.test(GRAPH_FILE)) throw new Error('GRAPH_FILE must look like graph-name.json.');
 const MIN_CITY_PANOS = 4;
 // Panoramas that cannot give a believable seam are left out.
 const MAX_BLACK = 0.05; // share of the band that is black: half-sphere cameras, masks
@@ -189,7 +197,7 @@ if (!isMainThread) {
 const { default: sharp } = await import('sharp');
 const { TIME_ZONES } = await import('./landmarks.mjs');
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = workspaceRoot;
 const panosFile = path.join(root, 'public', 'panos.json');
 if (!fs.existsSync(panosFile)) {
   console.error('public/panos.json is missing. Run "npm run prepare-data" first.');
@@ -342,7 +350,7 @@ const keep = everyPano.map((pano, p) => {
   const { black, brightness } = bandQuality(everyCells[p]);
   if (black > MAX_BLACK) return dropped['partly black']++, false;
   if (brightness < MIN_BRIGHTNESS) return dropped.dark++, false;
-  if (haveClip && !(scores[pano.id]?.appeal >= MIN_APPEAL)) return dropped.unappealing++, false;
+  if (SELECTION_MODE === 'appeal' && haveClip && !(scores[pano.id]?.appeal >= MIN_APPEAL)) return dropped.unappealing++, false;
   return true;
 });
 // Sharpness needs a larger copy of the image, so it is only measured for the
@@ -358,13 +366,15 @@ await Promise.all(
     }
   })
 );
-// The most appealing MAX_PER_CITY of each city; cities left with too few are dropped.
+// Appeal mode keeps the most appealing city members. Ordinary mode applies the
+// same cap deterministically without using aesthetic scores.
 const appeal = (pano) => scores[pano.id]?.appeal ?? 0.5;
 {
   const byCity = new Map();
   everyPano.forEach((pano, p) => keep[p] && (byCity.get(pano.place) ?? byCity.set(pano.place, []).get(pano.place)).push(p));
   for (const members of byCity.values()) {
-    members.sort((x, y) => appeal(everyPano[y]) - appeal(everyPano[x]));
+    if (SELECTION_MODE === 'appeal') members.sort((x, y) => appeal(everyPano[y]) - appeal(everyPano[x]));
+    else members.sort((x, y) => everyPano[x].id.localeCompare(everyPano[y].id));
     for (const p of members.splice(MAX_PER_CITY)) (keep[p] = false), dropped['over the limit for their city']++;
     if (members.length < MIN_CITY_PANOS) for (const p of members) (keep[p] = false), dropped['in a city with too few left']++;
   }
@@ -550,9 +560,10 @@ for (let i = 0; i < names.length; i++) {
 const cities = cityNames.map((name, c) => {
   const members = panos.map((_, i) => i).filter((i) => city[i] === c);
   const mean = (key) => members.reduce((sum, i) => sum + panos[i][key], 0) / members.length;
-  // The face of the city: its most appealing panorama, a landmark if it has one.
+  // Appeal mode presents its most attractive member. Ordinary mode does not
+  // let the aesthetic score affect which panorama represents the city.
   const rank = (i) => appeal(panos[i]) + (panos[i].landmark ? 0.2 : 0);
-  const hero = members.reduce((x, y) => (rank(y) > rank(x) ? y : x));
+  const hero = SELECTION_MODE === 'appeal' ? members.reduce((x, y) => (rank(y) > rank(x) ? y : x)) : members[0];
   return { name, lat: Number(mean('lat').toFixed(4)), lon: Number(mean('lon').toFixed(4)), tz: TIME_ZONES[name] ?? null, count: members.length, hero };
 });
 
@@ -576,11 +587,12 @@ const nodes = panos.map((pano, i) => {
 console.log(cities.map((c) => `${c.name} ${c.count}`).join(', '));
 
 fs.writeFileSync(
-  path.join(root, 'public', 'graph.json'),
+  path.join(root, 'public', GRAPH_FILE),
   JSON.stringify({
     measure: 'seam-strip RMS difference + weighted (1 - model similarity); stored x 10000, lower is better',
     weights: { clip: CLIP_WEIGHT, dino: dinoWeight },
     stripDegrees: STRIP_CELLS * CELL_DEG,
+    selectionMode: SELECTION_MODE,
     leftOut: dropped,
     cities,
     nodes,
@@ -588,4 +600,4 @@ fs.writeFileSync(
     modes,
   })
 );
-console.log(`Wrote public/graph.json (${n} panoramas, ${cities.length} cities).`);
+console.log(`Wrote public/${GRAPH_FILE} (${n} panoramas, ${cities.length} cities; ${SELECTION_MODE} selection).`);

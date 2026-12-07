@@ -56,8 +56,11 @@ export function createPlanner(graph) {
     const w = (e) => (shake ? cost[e] * shake[e] : cost[e]);
     const scale = Math.max(direct, 1000);
     const wander = (b, c) => (WANDER * (cityKm[b][c] + cityKm[c][to] - cityKm[b][to])) / scale;
-    // A stop costs more the less appealing it is, and a little more if it is not at a landmark.
-    const dull = (i) => DULL * (1 - nodes[i].appeal) + (nodes[i].landmarkMetres <= 320 ? 0 : PLAIN);
+    // The ordinary experiment deliberately removes aesthetic and landmark
+    // preferences so route choice measures seam compatibility alone.
+    const dull = graph.selectionMode === 'ordinary'
+      ? () => 0
+      : (i) => DULL * (1 - nodes[i].appeal) + (nodes[i].landmarkMetres <= 320 ? 0 : PLAIN);
 
     // The wanted length first, then shorter ones, then one longer.
     const lengths = [wanted];

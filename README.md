@@ -19,6 +19,78 @@ The long-term goal is to build a graph of panoramas connected through visual sim
 5. `npm run build-graph` chooses the panoramas (not black, dark or blurred; appealing; at most 70 per city) and, for every pair in different cities, finds the two headings at which they join best. A seam is scored on pixels (difference inside the strip the blend covers) plus content (how unlike the two sides are to a model). The search runs four times, with the content term off, from CLIP, from DINOv2 and from both, over the same panoramas, and prints how often the modes agree. In each mode every panorama keeps its best seam to every other city. The result is `public/graph.json`.
 6. `npm run dev` and open the printed URL.
 
+### Local ordinary-street experiment
+
+The panoramas downloaded by the `worldwalk/get_panos.py` experiment can be
+tested without replacing the R2-backed viewer dataset. A named profile keeps
+its source links, prepared images, embedding cache and graphs under
+`profiles/ordinary/` (gitignored). Run these commands from WSL in this
+repository:
+
+```bash
+# Registers ../mapillary_data with hard links; it does not copy or modify the originals.
+WORLDWALK_PROFILE=ordinary npm run import-local
+
+# 2048 is enough for this retrieval experiment and avoids a needless upscale.
+WORLDWALK_PROFILE=ordinary PANORAMA_WIDTH=2048 npm run prepare-data
+
+# CPU-only and resumable. This is the slow step; completed embeddings stay on disk.
+WORLDWALK_PROFILE=ordinary npm run embed
+
+# Build only the combined pixel + CLIP + DINO mode to make the first test faster.
+# Ordinary keeps black/dark/blur checks but removes CLIP appeal filtering,
+# appeal-based city ranking and the route planner's landmark/appeal preference.
+WORLDWALK_PROFILE=ordinary SELECTION_MODE=ordinary GRAPH_MODES=both \
+  GRAPH_FILE=graph-ordinary.json npm run build-graph
+
+# Control graph: the same images and cached embeddings with Yusuf's appeal filter.
+WORLDWALK_PROFILE=ordinary SELECTION_MODE=appeal GRAPH_MODES=both \
+  GRAPH_FILE=graph-appeal.json npm run build-graph
+```
+
+Choose which completed graph the viewer should load, then start it:
+
+```bash
+WORLDWALK_PROFILE=ordinary npm run select-graph -- ordinary  # or: appeal
+WORLDWALK_PROFILE=ordinary npm run dev
+```
+
+The main `data/` and `public/` directories are unchanged. Rerunning the import
+or embedding step resumes safely. The two graph builds reuse the same CLIP and
+DINO embedding files.
+
+### Retrieval-mode comparison gallery
+
+An existing graph containing at least two retrieval modes can be compared
+without recomputing embeddings. The gallery uses the best cross-city edge for
+each query in each mode, renders both panoramas centred on their selected seam,
+and applies the same five-level multiband blend. Scores are deliberately not
+shown.
+
+```bash
+# Main/R2-backed graph; 30 queries by default.
+npm run gallery-modes
+
+# A named profile, after its graph has been selected as graph.json.
+WORLDWALK_PROFILE=ordinary npm run gallery-modes -- --queries 30
+```
+
+Open `out/retrieval-modes-main/index.html` (or the corresponding profile name).
+This reads the existing `graph.json` and panorama JPEGs only; it does not load
+either neural network.
+
+To inspect every panorama in the active R2 catalog, including images excluded
+from the graph, generate the searchable panorama contact sheet:
+
+```bash
+npm run gallery-panoramas
+```
+
+Open `out/r2-panorama-gallery/index.html`. The page can filter by city,
+landmark association, graph membership and CLIP appeal. Its previews show the
+complete equirectangular images consistently and are generated incrementally;
+rerunning the command only creates missing thumbnails and never runs a model.
+
 ### What you see
 
 - **Planner.** Pick a start and a destination from the list or by clicking cities on the globe. The route is planned in the browser the moment both are chosen (`src/journey.js`): the cheapest chain of seams with a number of stops that grows with the distance, paying for seam cost, dull stops, wandering off the direct line, and long waits inside a stop. "Match streets by" switches between the four sets of seams (also in the tuning drawer, where it re-plans the trip you are on; `&search=dino` in a link). "Another route" plans again with the costs shaken; "Surprise me" picks the cities. `?from=Paris&to=Kyoto` in the address opens straight into a trip.

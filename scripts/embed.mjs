@@ -30,6 +30,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { AutoModel, AutoTokenizer, CLIPTextModelWithProjection, CLIPVisionModelWithProjection, Tensor } from '@huggingface/transformers';
+import { workspaceRoot } from './workspace.mjs';
 
 export const VIEWS = 12;
 export const DIM = 512;
@@ -84,7 +85,7 @@ const BAD = [
   'scaffolding',
 ];
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = workspaceRoot;
 const dir = path.join(root, 'data', 'clip');
 const idsFile = path.join(dir, 'ids.json');
 const viewsFile = path.join(dir, 'views.f32');

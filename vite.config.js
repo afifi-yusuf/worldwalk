@@ -20,7 +20,10 @@ if (deploying) secrets.VITE_MAPBOX_TOKEN = secrets.VITE_MAPBOX_TOKEN_DEPLOY ?? '
 delete secrets.VITE_MAPBOX_TOKEN_DEPLOY;
 Object.assign(process.env, secrets);
 
+const profile = (process.env.WORLDWALK_PROFILE ?? '').trim();
+if (profile && !/^[a-zA-Z0-9_-]+$/.test(profile)) throw new Error('Invalid WORLDWALK_PROFILE.');
+
 export default defineConfig({
   // The deployment build copies only the images its graph uses.
-  publicDir: deploying ? false : 'public',
+  publicDir: deploying ? false : profile ? `profiles/${profile}/public` : 'public',
 });
