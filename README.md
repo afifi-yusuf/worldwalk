@@ -28,6 +28,14 @@ The long-term goal is to build a graph of panoramas connected through visual sim
 - **Looks.** `L` cycles colour grades (Film, Natural, Golden hour, Postcard, Noir, Neon).
 - **Keys.** `←` `→` turn, `N` / `P` turn to the next or previous seam, `Space` auto-turn, `T` the tuning drawer (blend mode and width, curved seams, colour matching, light sweep, seam overlay).
 
+### In a headset (WebXR)
+
+Start a trip, then press **Enter VR** beside "New trip". The button only appears in browsers that can show immersive VR, such as the Meta Quest Browser, or Chrome with a PC headset. In the headset the panorama is fixed to the room and you travel by turning: every degree your head turns is a degree along the trip, so each seam stays put in the room and you look through it into the next city. The thumbstick snap-turns 30° for seated use. The place and the way on are written low in front of you, and the text drifts after you only once you have turned well away. The code is in `src/xr.js`; the panorama is the same shader as on the screen, compiled with `XR` defined.
+
+WebXR only runs on a secure page. Either deploy (`npm run deploy`), or connect a Quest by USB, run `adb reverse tcp:5173 tcp:5173`, and open `http://localhost:5173` in the Quest Browser.
+
+Without a headset: in `npm run dev`, typing `worldwalk.vr(30, 10)` in the browser console draws the headset's view on the screen, with the head turned 30° right and 10° up. `worldwalk.vr(null)` goes back. Meta's Immersive Web Emulator extension for Chrome gives a whole emulated headset.
+
 `npm run deploy` builds a copy with only the graph's panoramas and publishes it to Cloudflare Pages; it uses `VITE_MAPBOX_TOKEN_DEPLOY` (a token restricted to the site's address), never the local token.
 
 ## Current Progress

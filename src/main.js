@@ -9,6 +9,7 @@ import { MIN_DWELL, createPlanner, localTime, zoneOffset } from './journey.js';
 import { SEAM_REACH, SEAM_ROWS, fitSeam } from './seam.js';
 import { initMap } from './map.js';
 import { initPlanner } from './planner.js';
+import { initXr } from './xr.js';
 
 // The viewer treats rotation as a line, not a circle: `travel` is the
 // unwrapped heading in radians and keeps growing as you turn. A journey cuts
@@ -52,6 +53,7 @@ const material = new THREE.ShaderMaterial({
     uOffsetB: { value: 0 },
     uYaw: { value: 0 },
     uPitch: { value: 0 },
+    uHeadYaw: { value: 0 }, // in a headset: where the head faces in the room (xr.js)
     uTanHalfFov: { value: 1 },
     uAspect: { value: 1 },
     uSeam: { value: 0 }, // seam heading relative to the view centre
@@ -77,8 +79,18 @@ const material = new THREE.ShaderMaterial({
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
+    #ifdef XR
+    varying vec3 vWorldDir;
+    #endif
     void main() {
       vUv = uv;
+      #ifdef XR
+        // In a headset each eye has its own, off-centre view: the ray through
+        // this corner comes from the eye's projection, turned into the room.
+        // Points on the near plane interpolate linearly across the screen.
+        vec4 near = inverse(projectionMatrix) * vec4(position.xy, -1.0, 1.0);
+        vWorldDir = transpose(mat3(viewMatrix)) * (near.xyz / near.w);
+      #endif
       gl_Position = vec4(position.xy, 0.0, 1.0);
     }
   `,
@@ -91,6 +103,10 @@ const material = new THREE.ShaderMaterial({
     uniform float uContrast, uSaturation, uVignette, uGrain, uFade, uDim;
     uniform vec3 uGainA, uGainB, uWarm, uShadow, uHighlight;
     varying vec2 vUv;
+    #ifdef XR
+    varying vec3 vWorldDir;
+    uniform float uHeadYaw;
+    #endif
 
     const float PI = 3.141592653589793;
     const int BANDS = 5;
@@ -107,11 +123,17 @@ const material = new THREE.ShaderMaterial({
 
     void main() {
       vec2 p = vUv * 2.0 - 1.0;
-      vec3 ray = normalize(vec3(p.x * uAspect * uTanHalfFov, p.y * uTanHalfFov, -1.0));
-      float c = cos(uPitch), s = sin(uPitch);
-      vec3 dir = vec3(ray.x, ray.y * c - ray.z * s, ray.y * s + ray.z * c);
-
-      float az = atan(dir.x, -dir.z); // heading of this pixel relative to the view centre
+      #ifdef XR
+        // Headings are measured from where the head faces, so "relative to the
+        // view centre" means the same here as on a screen.
+        vec3 dir = normalize(vWorldDir);
+        float az = mod(atan(dir.x, -dir.z) - uHeadYaw + PI, 2.0 * PI) - PI;
+      #else
+        vec3 ray = normalize(vec3(p.x * uAspect * uTanHalfFov, p.y * uTanHalfFov, -1.0));
+        float c = cos(uPitch), s = sin(uPitch);
+        vec3 dir = vec3(ray.x, ray.y * c - ray.z * s, ray.y * s + ray.z * c);
+        float az = atan(dir.x, -dir.z); // heading of this pixel relative to the view centre
+      #endif
       float lat = asin(clamp(dir.y, -1.0, 1.0));
       float lon = uYaw + az;
       // The seam is not a straight line: at each height it sits where the two
@@ -167,9 +189,13 @@ const material = new THREE.ShaderMaterial({
       g = (g - 0.5) * uContrast + 0.5;
       g *= mix(uShadow, uHighlight, smoothstep(0.05, 0.85, l));
       g = g * (1.0 - uFade) + uFade * 0.55;
-      float r = length(p * vec2(uAspect, 1.0)) / length(vec2(uAspect, 1.0));
-      g *= 1.0 - uVignette * smoothstep(0.3, 1.05, r);
-      g += (fract(sin(dot(gl_FragCoord.xy + mod(uTime, 10.0) * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * uGrain;
+      // Vignette and grain belong to a screen. In a headset a vignette is
+      // tunnel vision and grain differs between the eyes, so both are left out.
+      #ifndef XR
+        float r = length(p * vec2(uAspect, 1.0)) / length(vec2(uAspect, 1.0));
+        g *= 1.0 - uVignette * smoothstep(0.3, 1.05, r);
+        g += (fract(sin(dot(gl_FragCoord.xy + mod(uTime, 10.0) * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * uGrain;
+      #endif
       color = pow(clamp(g, 0.0, 1.0), vec3(2.2)) * uDim;
 
       gl_FragColor = vec4(color, 1.0);
@@ -183,6 +209,7 @@ const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
 quad.frustumCulled = false;
 scene.add(quad);
 const camera = new THREE.Camera();
+const xr = initXr({ renderer, material, geometry: quad.geometry, button: document.getElementById('enterVr') });
 
 // ---- state -----------------------------------------------------------------
 
@@ -676,9 +703,26 @@ function updateHud(current) {
   if (loading !== (ui.status.textContent !== '')) ui.status.textContent = loading ? 'Loading panorama…' : '';
 }
 
+// The page's title and turn chip cannot be seen from inside a headset; this
+// is the same information for the text written into the scene there.
+function headsetLines(current) {
+  const pano = route.pano(current);
+  const lines = { kicker: landmarkOf(pano) || `Stop ${current + 1} of ${route.length}`, place: cityOf(pano).name, next: '' };
+  if (current < route.length - 1) {
+    // In steps of 5° so the text is not redrawn on every frame of a turn.
+    const left = 5 * Math.round(Math.max(0, route.seamAfter(current) - state.travel) / DEG / 5);
+    lines.next = `Turn right  ·  ${left}° to ${cityOf(route.pano(current + 1)).name}`;
+  } else if (route.length > 1 && journey) {
+    lines.next = `You have arrived  ·  ${km(journey.km)} from ${cityOf(route.pano(0)).name}`;
+  }
+  return lines;
+}
+
 // ---- frame -----------------------------------------------------------------
 
 function resize() {
+  // A headset sets its own size; the canvas must not change while it presents.
+  if (renderer.xr.isPresenting) return;
   const { clientWidth: w, clientHeight: h } = canvas;
   const ratio = renderer.getPixelRatio();
   if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
@@ -691,16 +735,18 @@ const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) 
 let last = performance.now();
 let dim = 0.5;
 
-function frame(now) {
-  render(now);
-  requestAnimationFrame(frame);
-}
-
-function render(now) {
-  const dt = Math.min((now - last) / 1000, 0.1);
+// Driven by the renderer's animation loop, which is the headset's own frame
+// loop while presenting (the page's requestAnimationFrame stops then).
+function render(now, xrFrame) {
+  const dt = clamp((now - last) / 1000, 0, 0.1);
   last = now;
 
+  // In a headset, turning your head is travelling: it moves the travel line
+  // exactly as far as the head turned, so the picture stays fixed in the room.
+  const turned = xr.update(xrFrame, dt);
   if (turn) {
+    turn.from += turned;
+    turn.to += turned;
     const t = Math.min((now - turn.start) / turn.duration, 1);
     state.travel = turn.from + (turn.to - turn.from) * easeInOut(t);
     if (t === 1) turn = null;
@@ -708,9 +754,13 @@ function render(now) {
     let rate = 0;
     if (keys.has('ArrowRight')) rate += 60;
     if (keys.has('ArrowLeft')) rate -= 60;
-    if (mode === 'plan' && !reducedMotion.matches) rate += 4; // the backdrop drifts while you plan
-    else if (ui.autoRotate.checked && !drag) rate += 14;
-    state.travel += rate * DEG * dt;
+    // Turning the world for someone in a headset makes them queasy, so neither
+    // the backdrop drift nor auto-turn runs there.
+    if (!xr.active) {
+      if (mode === 'plan' && !reducedMotion.matches) rate += 4; // the backdrop drifts while you plan
+      else if (ui.autoRotate.checked && !drag) rate += 14;
+    }
+    state.travel += rate * DEG * dt + turned;
   }
 
   resize();
@@ -726,7 +776,7 @@ function render(now) {
   const fit = seamFit(k);
   // Narrow screens see less of the scene, so the seam's approach is shorter.
   const aspect = material.uniforms.uAspect.value;
-  const halfView = Math.atan(Math.tan(state.fov / 2) * aspect);
+  const halfView = xr.active ? 50 * DEG : Math.atan(Math.tan(state.fov / 2) * aspect); // headsets see about 100° across
   const FLIGHT = clamp(halfView * 0.95, 18 * DEG, 48 * DEG);
   const crossed = clamp((FLIGHT - (seamHeading - state.travel)) / (2 * FLIGHT), 0, 1);
 
@@ -759,7 +809,12 @@ function render(now) {
   }
   evict(keep);
 
-  renderer.render(scene, camera);
+  if (xr.active) {
+    xr.show(mode === 'travel' ? headsetLines(current) : null);
+    renderer.render(xr.scene, xr.camera);
+  } else {
+    renderer.render(scene, camera);
+  }
 
   updateHud(current);
   if (mode === 'travel') {
@@ -779,7 +834,17 @@ function render(now) {
 }
 
 // For poking at the viewer from the browser console while developing.
-if (import.meta.env.DEV) window.worldwalk = { state, render, route: () => route };
+// `worldwalk.vr(yaw, pitch)` draws the headset's view on the screen, with the
+// head turned yaw degrees right and pitch degrees up; `worldwalk.vr(null)` ends it.
+if (import.meta.env.DEV) {
+  window.worldwalk = {
+    state,
+    render,
+    route: () => route,
+    xr,
+    vr: (yaw, pitch) => xr.preview(yaw, pitch, state.fov / DEG, canvas.clientWidth / canvas.clientHeight),
+  };
+}
 
 // ---- trips -------------------------------------------------------------------
 
@@ -843,7 +908,7 @@ async function start() {
   const featured = Math.floor(Math.random() * graph.cities.length);
   showBackdrop(featured);
   buildRibbon();
-  requestAnimationFrame(frame);
+  renderer.setAnimationLoop(render);
 
   let resumeFrom = null; // set while planning the next leg from where you stand
   let backdropCity = featured;
