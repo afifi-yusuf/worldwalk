@@ -6,8 +6,9 @@
 // Only changes of heading are used, so it does not matter which way the phone
 // calls north, and dragging still works on top.
 //
-// iPhones only hand out orientation after asking, and only from a tap, so
-// this is switched on with a button.
+// It is on by default on phones, with a button to switch it off. iPhones only
+// hand out orientation after asking, and only from a tap, so there it starts
+// at the first tap on the page.
 
 import * as THREE from 'three';
 
@@ -56,14 +57,16 @@ export function initMotion({ button, onEnable }) {
     show(label);
   }
 
-  async function enable() {
+  // quiet: started without being asked, so a phone with nothing to report
+  // just carries on as before instead of saying so.
+  async function enable(quiet = false) {
     try {
       // iOS asks the person; everywhere else there is nothing to ask.
       if (typeof DeviceOrientationEvent.requestPermission === 'function' && (await DeviceOrientationEvent.requestPermission()) !== 'granted') {
-        return disable('Motion blocked');
+        return disable('Motion blocked'), false;
       }
     } catch {
-      return disable('Motion blocked');
+      return disable(quiet ? undefined : 'Motion blocked'), false; // iOS, when not called from a tap
     }
     heard = anchored = false;
     window.addEventListener('deviceorientation', onOrientation);
@@ -71,7 +74,8 @@ export function initMotion({ button, onEnable }) {
     show();
     onEnable?.();
     // A laptop with a touch screen has the event but nothing to report.
-    timer = setTimeout(() => !heard && disable('No motion sensor'), 2500);
+    timer = setTimeout(() => !heard && disable(quiet ? undefined : 'No motion sensor'), 2500);
+    return true;
   }
 
   // How far the phone has turned to the right since the last call, in radians.
@@ -97,14 +101,17 @@ export function initMotion({ button, onEnable }) {
     else disable();
     localStorage.setItem(STORED, want ? '1' : '0');
   });
-  // Someone who used it last time gets it back at their first tap (iOS will
-  // not let it start without one).
-  if (localStorage.getItem(STORED) === '1') {
-    const resume = (e) => {
-      document.removeEventListener('click', resume, true);
-      if (!motion.active && !button.contains(e.target)) enable();
-    };
-    document.addEventListener('click', resume, true);
+  // On unless it was switched off here before. Where the browser will only
+  // start it from a tap (iOS), it begins with the first one: choosing a city, say.
+  if (localStorage.getItem(STORED) !== '0') {
+    enable(true).then((started) => {
+      if (started) return;
+      const start = (e) => {
+        document.removeEventListener('click', start, true);
+        if (!motion.active && !button.contains(e.target)) enable(true);
+      };
+      document.addEventListener('click', start, true);
+    });
   }
   return motion;
 }
