@@ -8,6 +8,89 @@ Instead of navigating through geographically connected panoramas, we want to con
 
 The long-term goal is to build a graph of panoramas connected through visual similarity, allowing us to find paths between arbitrary starting and ending locations.
 
+## Start here
+
+All commands below run from WSL in the repository:
+
+```bash
+cd /mnt/c/Users/fabie/Desktop/UNI/Berkeley/_courses/CS_280A/group_proj/worldwalk-viewer
+npm install
+```
+
+### Fastest: run the shared viewer
+
+Download the prepared panoramas, embeddings and graph from Cloudflare R2, then
+start the app:
+
+```bash
+node scripts/share-data.mjs pull
+npm run dev
+```
+
+Open the URL printed by Vite, normally `http://localhost:5173`. The pull is
+resumable: existing panorama JPEGs are not downloaded again. It does refresh
+the shared `graph.json` and score files, so run it before—not in the middle
+of—local graph experiments.
+
+### Recommended branch result: quality + diverse streets
+
+After the R2 pull, reproduce the graph that gave the best-looking seams in our
+current qualitative tests:
+
+```bash
+# Reuses cached CLIP/DINO image embeddings; recalculates text scores and thumbnails.
+npm run embed
+
+# Technical filtering + GPS/DINO diversity + up to 10 scenic images per city.
+npm run build-diverse
+
+# Activate the named result and launch it.
+npm run use-graph -- graph-r2-diverse.json
+npm run dev
+```
+
+`npm run embed` should print `0 to embed` for CLIP and DINO after a complete R2
+pull. Thumbnail regeneration can still take a few minutes. `npm run
+build-diverse` is the slower graph search; it writes a named file and does not
+replace the active graph while running.
+
+### Switch graphs without rebuilding
+
+Stop neither Vite nor the browser. Activate a named graph and hard-refresh the
+page with `Ctrl+Shift+R`:
+
+```bash
+npm run use-graph -- graph-r2-diverse.json
+npm run use-graph -- graph-r2-natural-baseline.json
+npm run use-graph -- graph-r2-min-appeal-zero.json
+```
+
+Named graphs are generated local artifacts and may not exist in a fresh clone.
+The diverse one is created by `npm run build-diverse`; commands for rebuilding
+the two R2 comparison baselines are:
+
+```bash
+SELECTION_MODE=ordinary GRAPH_MODES=both \
+  GRAPH_FILE=graph-r2-natural-baseline.json npm run build-graph
+
+SELECTION_MODE=appeal MIN_APPEAL=0 GRAPH_MODES=both \
+  GRAPH_FILE=graph-r2-min-appeal-zero.json npm run build-graph
+```
+
+`public/graph.json` is always the graph currently served by the viewer.
+
+### What to compare
+
+For several identical start/destination pairs, inspect:
+
+- whether the transition seam follows compatible roads/buildings;
+- whether routes repeatedly use the same panorama;
+- how often plazas or landmarks dominate the journey;
+- whether visual interest improves at the cost of geometric continuity.
+
+The current qualitative result is that diverse selection produces the most
+natural seams. This is not yet a formal user study.
+
 ## Changes on `experiments-fabien-viewer`
 
 This branch starts from Yusuf's `panorama-viewer` commit `c315cc9` and keeps
@@ -126,13 +209,17 @@ and `ordinary` graphs use no quality or scenic route penalty.
 
 ### Reproducing the diverse R2 graph
 
-With the R2 dataset and existing embeddings present, `npm run build-graph`
-uses diverse selection by default. The explicit variable below documents the
-experiment and makes the command reproducible:
+The short reproducible workflow is:
 
 ```bash
-# Recalculate quality/scenic text scores. Cached images are not re-embedded.
 npm run embed
+npm run build-diverse
+npm run use-graph -- graph-r2-diverse.json
+```
+
+`build-diverse` is a wrapper around the following explicit configuration:
+
+```bash
 
 SELECTION_MODE=diverse \
 MIN_QUALITY=0.35 \
@@ -142,9 +229,6 @@ MAX_PER_CITY=70 \
 GRAPH_MODES=both \
 GRAPH_FILE=graph-r2-diverse.json \
 npm run build-graph
-
-cp public/graph-r2-diverse.json public/graph.json
-npm run dev
 ```
 
 `GRAPH_FILE` prevents an experiment from overwriting the active graph while it
@@ -165,7 +249,7 @@ search to reduce graph-build time; omit it to build all four comparison modes.
 - `PANORAMA_WIDTH`, `GRAPH_MODES`, `GRAPH_FILE`, `MAX_PER_CITY` and the
   selection thresholds are configurable without editing source files.
 
-## Running the Viewer
+## Full data pipeline reference
 
 1. `npm install`
 2. Get the panoramas, one of:

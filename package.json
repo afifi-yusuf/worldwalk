@@ -8,6 +8,8 @@
     "import-local": "node scripts/import-local-panoramas.mjs",
     "embed": "node scripts/embed.mjs",
     "build-graph": "node scripts/build-graph.mjs",
+    "build-diverse": "node scripts/build-diverse.mjs",
+    "use-graph": "node scripts/use-graph.mjs",
     "select-graph": "node scripts/select-graph.mjs",
     "gallery-modes": "node scripts/retrieval-mode-gallery.mjs",
     "gallery-panoramas": "node scripts/panorama-catalog-gallery.mjs",
