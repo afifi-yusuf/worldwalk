@@ -32,6 +32,7 @@ const SETTLE = 0.35; // seconds the screen's view takes to catch up with the hea
 const SCREEN_FOV = 62 * DEG; // the screen's view, top to bottom...
 const SCREEN_ACROSS = 100 * DEG; // ...and at most this across, so a wide window is not stretched at its sides
 const SCREEN_LINES = 1080; // at most, so it costs little next to the headset's own frames
+const SCREEN_TILT = 0.5; // the screen's view tilts this much as far up and down as the head, so the HUD stays in it
 const wrap = (a) => ((((a + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
 
 function leanParam(centimetres) {
@@ -89,7 +90,6 @@ export function initXr({ renderer, material, geometry, button, onSelect }) {
   const level = new THREE.Quaternion();
   const levelEuler = new THREE.Euler();
   let screenViewSet = false;
-  let screenFrame = 0;
 
   // Heading of the head, to the right of the space's forward, ignoring pitch and roll.
   function headOf(q, at) {
@@ -108,6 +108,7 @@ export function initXr({ renderer, material, geometry, button, onSelect }) {
   // Eases the screen's view after the head (whose pose head() just read).
   function follow(dt) {
     levelEuler.setFromQuaternion(quaternion, 'YXZ');
+    levelEuler.x *= SCREEN_TILT;
     levelEuler.z = 0;
     level.setFromEuler(levelEuler);
     if (!screenViewSet) {
@@ -241,9 +242,10 @@ export function initXr({ renderer, material, geometry, button, onSelect }) {
       return turned;
     },
     // Once a frame after the headset's own drawing: the view on the page.
-    // Every other frame is plenty for a screen, and halves what it costs.
+    // Every frame, so a recording of it at 60 fps is smooth; at 1080 lines it
+    // is a tenth of what the headset's two eyes cost.
     spectate() {
-      if (!renderer.xr.isPresenting || !screenViewSet || screenFrame++ % 2) return;
+      if (!renderer.xr.isPresenting || !screenViewSet) return;
       const canvas = renderer.domElement;
       const scale = Math.min(window.devicePixelRatio || 1, SCREEN_LINES / Math.max(1, canvas.clientHeight));
       const width = Math.max(1, Math.round(canvas.clientWidth * scale));
