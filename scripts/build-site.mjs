@@ -19,12 +19,18 @@ fs.rmSync(dist, { recursive: true, force: true });
 execFileSync('npx', ['vite', 'build'], { cwd: root, stdio: 'inherit', env: { ...process.env, WORLDWALK_DEPLOY: '1' } });
 
 fs.mkdirSync(path.join(dist, 'panos', 'thumbs'), { recursive: true });
+fs.mkdirSync(path.join(dist, 'panos', 'depth'), { recursive: true });
 fs.copyFileSync(path.join(pub, 'graph.json'), path.join(dist, 'graph.json'));
 let bytes = 0;
+let depths = 0;
 for (const { id } of graph.nodes) {
-  for (const file of [`panos/${id}.jpg`, `panos/thumbs/${id}.jpg`]) {
+  // Depth maps (npm run depth) are only there for the panoramas that have been through it.
+  const depth = `panos/depth/${id}.png`;
+  const hasDepth = fs.existsSync(path.join(pub, depth));
+  depths += hasDepth;
+  for (const file of [`panos/${id}.jpg`, `panos/thumbs/${id}.jpg`, ...(hasDepth ? [depth] : [])]) {
     fs.copyFileSync(path.join(pub, file), path.join(dist, file));
     bytes += fs.statSync(path.join(dist, file)).size;
   }
 }
-console.log(`dist/ ready: ${graph.nodes.length} panoramas in ${graph.cities.length} cities, ${(bytes / 1e6).toFixed(0)} MB of images.`);
+console.log(`dist/ ready: ${graph.nodes.length} panoramas (${depths} with depth) in ${graph.cities.length} cities, ${(bytes / 1e6).toFixed(0)} MB of images.`);

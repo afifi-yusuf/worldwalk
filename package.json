@@ -7,6 +7,7 @@
     "prepare-data": "node scripts/prepare-data.mjs",
     "import-local": "node scripts/import-local-panoramas.mjs",
     "embed": "node scripts/embed.mjs",
+    "depth": "node scripts/depth.mjs",
     "build-graph": "node scripts/build-graph.mjs",
     "build-diverse": "node scripts/build-diverse.mjs",
     "use-graph": "node scripts/use-graph.mjs",
