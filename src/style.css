@@ -97,7 +97,7 @@ kbd {
 }
 
 /* Everything that belongs to the journey waits offstage while planning. */
-.planning :is(#title, #next, #ribbon, #tools, #tuning, #credit, #crossing, #arrival) {
+.planning :is(#title, #next, #ribbon, #tools, #tuning, #xray, #credit, #crossing, #arrival) {
   display: none;
 }
 
@@ -612,7 +612,8 @@ kbd {
   color: var(--ink);
 }
 
-#tuning {
+#tuning,
+#xray {
   position: fixed;
   left: var(--edge);
   bottom: calc(var(--ribbon-h) + 54px);
@@ -713,6 +714,157 @@ fieldset.modes {
 #tuning .keys {
   margin: 0;
   color: var(--ink-soft);
+}
+
+/* ---- seam x-ray ----------------------------------------------------------- */
+
+#xray {
+  width: min(27rem, calc(100vw - 2 * var(--edge)));
+  max-height: calc(100dvh - var(--ribbon-h) - 54px - var(--edge));
+  overflow-y: auto;
+  gap: 10px;
+  font-size: 0.9rem;
+}
+#xray p,
+#xray h2,
+#xray ul,
+#xray dl,
+#xray figure {
+  margin: 0;
+}
+.xray-kicker,
+.xray-label {
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+}
+.xray-kicker {
+  text-transform: uppercase;
+  color: var(--brass);
+}
+.xray-title {
+  font: 600 1.5rem/1.1 var(--display);
+}
+.xray-sub,
+.xray-empty,
+.xray-note,
+.xray-rank {
+  color: var(--ink-soft);
+}
+.xray-body {
+  display: grid;
+  gap: 10px;
+}
+.xray-main {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 14px;
+  align-items: start;
+}
+.xray-strips {
+  display: flex;
+  gap: 5px;
+}
+.xray-strips figure {
+  display: grid;
+  gap: 3px;
+  justify-items: center;
+}
+.xray-strips canvas {
+  width: 54px;
+  height: 144px;
+  border-radius: 4px;
+  background: oklch(0 0 0 / 0.4);
+}
+.xray-strips figcaption {
+  max-width: 54px;
+  overflow: hidden;
+  font-size: 0.72rem;
+  color: var(--ink-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xray-readout {
+  display: grid;
+  gap: 8px;
+}
+.xray-bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: oklch(1 0 0 / 0.08);
+}
+.xray-bar span {
+  transition: width 300ms var(--ease-out);
+}
+#xray .pixels {
+  background: var(--steel);
+}
+#xray .features {
+  background: var(--brass);
+}
+.xray-terms {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 10px;
+}
+.xray-terms dt {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.xray-terms dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.xray-terms dt:last-of-type,
+.xray-terms dd:last-of-type {
+  padding-top: 3px;
+  border-top: 1px solid var(--line);
+  font-weight: 500;
+}
+.swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+.xray-modes {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+.xray-modes li {
+  display: grid;
+  grid-template-columns: 3.4em 1fr auto;
+  gap: 8px;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--ink-soft);
+}
+.xray-modes li.current {
+  border-color: var(--line);
+  color: var(--ink);
+}
+.xray-modes .mode {
+  font-weight: 500;
+}
+.xray-modes li.same .verdict {
+  color: var(--brass);
+}
+.xray-modes img {
+  width: 44px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 3px;
+}
+.xray-note {
+  font-size: 0.8rem;
 }
 
 /* ---- planner -------------------------------------------------------------- */
@@ -1076,7 +1228,9 @@ fieldset.modes {
     align-items: flex-end;
   }
   #tools kbd,
-  #tuneToggle {
+  #tuneToggle,
+  #xrayToggle,
+  #xray {
     display: none;
   }
   #next {
@@ -1097,6 +1251,7 @@ fieldset.modes {
   #place.arrive,
   .globeMe,
   #tuning,
+  #xray,
   .sheet,
   #arrival,
   #next .arrow,

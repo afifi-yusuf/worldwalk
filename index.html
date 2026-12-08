@@ -54,7 +54,11 @@
       <button id="motion" type="button" aria-pressed="false" hidden>Motion</button>
       <button id="look" type="button" aria-label="Change the look of the picture">Look: <span id="lookName"></span> <kbd>L</kbd></button>
       <button id="tuneToggle" type="button" aria-expanded="false" aria-controls="tuning">Tune <kbd>T</kbd></button>
+      <button id="xrayToggle" type="button" aria-expanded="false" aria-controls="xray">X-ray <kbd>X</kbd></button>
     </div>
+
+    <!-- Why the trip joins two panoramas where it does (xray.js). -->
+    <aside id="xray" aria-label="Seam x-ray" aria-live="polite" hidden></aside>
 
     <aside id="tuning" aria-label="Blend tuning" hidden>
       <fieldset class="modes" data-search></fieldset>
