@@ -5,12 +5,13 @@
 // so each panorama is cut into TILES overlapping perspective views (a ring of
 // eight at the horizon, four looking up, four looking down). Its answer for
 // a view is relative inverse depth: right up to an unknown scale of its own
-// (zero already means infinitely far: it gives the sky exactly 0). One
-// least-squares solve finds the scale of every view at once, so that
-//   - where two views overlap they agree, and
-//   - the ground below the camera lies CAMERA_HEIGHT metres down,
-// which turns the whole panorama metric. The aligned views are feathered back
-// into one equirectangular map.
+// (zero already means infinitely far: it gives the sky exactly 0). So each
+// view needs only a scale:
+//   - where two views overlap they must agree, which fixes how their scales
+//     compare, and
+//   - the ground below the camera lies CAMERA_HEIGHT metres down, which fixes
+//     the scale of them all and turns the whole panorama metric.
+// The aligned views are feathered back into one equirectangular map.
 //
 //   public/panos/depth/<id>.png   inverse depth, 1 / metres, 0 = infinitely far,
 //                                 255 = MAX_DISPARITY; same layout as the panorama
@@ -26,11 +27,19 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import sharp from 'sharp';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline, RawImage } from '@huggingface/transformers';
 
+// transformers.js brings its own, newer sharp. Windows cannot load two
+// versions of sharp's native library into one process, so use that same copy.
+const sharpPath = createRequire(import.meta.resolve('@huggingface/transformers')).resolve('sharp');
+const sharp = (await import(pathToFileURL(sharpPath).href)).default;
+
 const MODEL = process.env.DEPTH_MODEL ?? 'onnx-community/depth-anything-v2-small';
+// Where the model runs. On a Mac, webgpu was twice as fast as the CPU but failed
+// on one panorama, and coreml hung, so the CPU is the default.
+const DEVICE = process.env.DEPTH_DEVICE ?? 'cpu';
 export const MAX_DISPARITY = 1 / 0.75; // nearest depth kept, as 1 / metres
 const CAMERA_HEIGHT = 2.0; // metres: Mapillary panoramas come from car roofs, helmets and backpacks
 const SIZE = 518; // the model's own input size
@@ -231,9 +240,24 @@ async function main() {
   console.log(`${ids.length} panoramas, ${todo.length} to do with ${MODEL}`);
   if (!todo.length) return;
 
-  const estimate = await pipeline('depth-estimation', MODEL, { dtype: 'fp32' });
+  const estimate = await pipeline('depth-estimation', MODEL, { dtype: 'fp32', device: DEVICE });
   const started = Date.now();
+  const failed = [];
   for (const [index, id] of todo.entries()) {
+    // One unreadable image should not end a run of hours: note it and go on.
+    try {
+      await one(id, index);
+    } catch (error) {
+      failed.push(id);
+      console.error(`  ${index + 1}/${todo.length} ${id}  failed: ${error.message}`);
+    }
+  }
+  if (failed.length) {
+    console.error(`${failed.length} failed: ${failed.join(' ')}`);
+    process.exitCode = 1;
+  }
+
+  async function one(id, index) {
     const src = await sharp(path.join(panosDir, `${id}.jpg`)).resize(SRC_W, SRC_H, { fit: 'fill' }).removeAlpha().raw().toBuffer();
     const images = TILES.map((t) => new RawImage(renderTile(src, t), SIZE, SIZE, 3));
     const maps = [];
