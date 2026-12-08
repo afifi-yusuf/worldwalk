@@ -16,6 +16,12 @@ CS 180/280A final project, Fall 2026.
 4. **Trip.** The route is planned in the browser when you choose the two cities: a chain of seams that pays for seam quality, detours and long waits.
 5. **Blend.** Multi-band blending in a shader, a cut bent along the path where the two pictures differ least, and colour matching near the join.
 
+## Controls
+
+- **Desktop:** drag or use `←` `→` to turn, scroll to zoom, `Space` to auto-turn, `L` to change the look.
+- **Phone:** drag, or tap **Motion** and hold the phone up like a window: turning around turns the view. iPhones ask for permission first.
+- **Headset:** **Enter VR** appears when the browser reports a WebXR headset; turning your head is travelling.
+
 ## Where everything is
 
 | What | Where |

@@ -599,6 +599,7 @@ kbd {
   cursor: pointer;
 }
 #tools button:hover,
+#tools button[aria-pressed='true'],
 #tools button[aria-expanded='true'] {
   color: var(--ink);
   background: var(--panel);
