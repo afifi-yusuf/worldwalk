@@ -74,6 +74,13 @@ kbd {
 .planning #view {
   cursor: default;
 }
+/* In a headset the page only shows the view it draws for recording. */
+.in-vr > :not(#view) {
+  display: none !important;
+}
+.in-vr #view {
+  cursor: none;
+}
 
 /* Darkens the top-left and the bottom so text holds on bright skies. */
 .scrim {

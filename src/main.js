@@ -127,39 +127,60 @@ const material = new THREE.ShaderMaterial({
       return vec2(fract(lon / (2.0 * PI) + 0.5), lat / PI + 0.5);
     }
 
-    #ifdef XR
-    // Where in a panorama the ray from an eye at offset e (from where the
-    // panorama was taken) along r lands. The point on the ray as far away as
-    // the depth map says in its current direction gives a better direction;
-    // three rounds settle it, since an eye is never far off-centre next to
-    // the distances in a street. shift turns a room heading into the
-    // panorama's longitude. With e = 0 this is exactly r.
-    vec2 throughDepth(sampler2D depth, float shift, vec3 e, vec3 r) {
-      vec3 d = r;
-      float er = dot(e, r), ee = dot(e, e);
-      for (int i = 0; i < 3; i++) {
-        float disparity = textureLod(depth, panoUv(atan(d.x, -d.z) + shift, asin(clamp(d.y, -1.0, 1.0))), 0.0).r * uMaxDisparity;
-        float far = 1.0 / max(disparity, 1e-3);
-        float t = -er + sqrt(max(er * er - ee + far * far, 0.0));
-        d = normalize(e + t * r);
-      }
-      return panoUv(atan(d.x, -d.z) + shift, asin(clamp(d.y, -1.0, 1.0)));
-    }
-    #endif
-
     // 0 before the seam, 1 after it, smooth over a band "width" radians wide.
     float crossing(float past, float width) {
       float w = clamp(past / max(width, 1e-5) + 0.5, 0.0, 1.0);
       return w * w * (3.0 - 2.0 * w);
     }
 
+    // The seam is not a straight line: at each height it sits where the two
+    // pictures agree best (worked out in seam.js when both have loaded).
+    float seamBend(float lat) {
+      return (texture2D(uCurve, vec2(0.5, lat / PI + 0.5)).r * 2.0 - 1.0) * uCurveSpan;
+    }
+
+    #ifdef XR
+    // Headings are measured from where the head faces, so "relative to the
+    // view centre" means the same here as on a screen.
+    float headingOf(vec3 d) {
+      return mod(atan(d.x, -d.z) - uHeadYaw + PI, 2.0 * PI) - PI;
+    }
+
+    // Where the ray from an eye at offset e (from the centre, where the
+    // panoramas were taken) along r meets the street, as a direction from the
+    // centre. Both panoramas share that one surface: each its own depth away
+    // from the seam, and across the seam a ramp from one to the other as wide
+    // as the colour blend. So the seam is painted on the street, in the same
+    // place for both eyes, and depth never jumps where the picture does not.
+    // The point on the ray as far away as the surface in its current direction
+    // gives a better direction; three rounds settle it, since an eye is never
+    // far off-centre next to the distances in a street. With e = 0 it is r.
+    vec3 throughDepth(vec3 e, vec3 r) {
+      vec3 d = r;
+      float er = dot(e, r), ee = dot(e, e);
+      for (int i = 0; i < 3; i++) {
+        float az = headingOf(d), lat = asin(clamp(d.y, -1.0, 1.0)), lon = uYaw + az;
+        float w = crossing(az - uSeam - seamBend(lat), uBlend);
+        float disparity = 0.0; // blended as 1 / distance, as the eyes judge depth
+        if (w < 1.0) disparity += (1.0 - w) * textureLod(uDepthA, panoUv(lon + uOffsetA, lat), 0.0).r;
+        if (w > 0.0) disparity += w * textureLod(uDepthB, panoUv(lon + uOffsetB, lat), 0.0).r;
+        float far = 1.0 / max(disparity * uMaxDisparity, 1e-3);
+        float t = -er + sqrt(max(er * er - ee + far * far, 0.0));
+        d = normalize(e + t * r);
+      }
+      return d;
+    }
+    #endif
+
     void main() {
       vec2 p = vUv * 2.0 - 1.0;
       #ifdef XR
-        // Headings are measured from where the head faces, so "relative to the
-        // view centre" means the same here as on a screen.
+        // Find where this eye's ray meets the street. From there on the picture
+        // is worked out as on a screen, from that point's direction from the
+        // centre: the panorama, seam and all, laid on the street.
         vec3 dir = normalize(vWorldDir);
-        float az = mod(atan(dir.x, -dir.z) - uHeadYaw + PI, 2.0 * PI) - PI;
+        if (uParallax > 0.5) dir = throughDepth(cameraPosition - uCentre, dir); // xr.js keeps the head within reach of the centre
+        float az = headingOf(dir);
       #else
         vec3 ray = normalize(vec3(p.x * uAspect * uTanHalfFov, p.y * uTanHalfFov, -1.0));
         float c = cos(uPitch), s = sin(uPitch);
@@ -168,10 +189,7 @@ const material = new THREE.ShaderMaterial({
       #endif
       float lat = asin(clamp(dir.y, -1.0, 1.0));
       float lon = uYaw + az;
-      // The seam is not a straight line: at each height it sits where the two
-      // pictures agree best (worked out in seam.js when both have loaded).
-      float bend = (texture2D(uCurve, vec2(0.5, lat / PI + 0.5)).r * 2.0 - 1.0) * uCurveSpan;
-      float past = az - uSeam - bend; // > 0 once this pixel is beyond the seam
+      float past = az - uSeam - seamBend(lat); // > 0 once this pixel is beyond the seam
 
       // Near the seam each picture leans towards the other's colour.
       vec3 ga = mix(vec3(1.0), uGainA, 1.0 - smoothstep(0.0, uMatchReach, -past));
@@ -179,16 +197,6 @@ const material = new THREE.ShaderMaterial({
 
       vec2 uvA = panoUv(lon + uOffsetA, lat);
       vec2 uvB = panoUv(lon + uOffsetB, lat);
-      #ifdef XR
-        // Each eye sees the street from where it is: the two eyes' views
-        // differ (depth), and leaning moves near things more than far ones.
-        // The seam stays where it is on the view; only what each side shows moves.
-        vec3 eye = cameraPosition - uCentre; // xr.js keeps the head within reach of the centre
-        if (uParallax > 0.5) {
-          uvA = throughDepth(uDepthA, uYaw - uHeadYaw + uOffsetA, eye, dir);
-          uvB = throughDepth(uDepthB, uYaw - uHeadYaw + uOffsetB, eye, dir);
-        }
-      #endif
       vec3 a = textureLod(uPanoA, uvA, 0.0).rgb * ga;
       vec3 b = textureLod(uPanoB, uvB, 0.0).rgb * gb;
       vec3 color;
@@ -890,6 +898,7 @@ function render(now, xrFrame) {
     u.uParallax.value = ui.depth.checked ? 1 : 0;
     xr.show(mode === 'travel' ? headsetLines(current) : null);
     renderer.render(xr.scene, xr.camera);
+    xr.spectate();
   } else {
     renderer.render(scene, camera);
   }
