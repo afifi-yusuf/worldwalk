@@ -10,10 +10,9 @@ The long-term goal is to build a graph of panoramas connected through visual sim
 
 ## Start here
 
-All commands below run from WSL in the repository:
+Run all commands from the repository root (`worldwalk-viewer/`):
 
 ```bash
-cd /mnt/c/Users/fabie/Desktop/UNI/Berkeley/_courses/CS_280A/group_proj/worldwalk-viewer
 npm install
 ```
 
@@ -91,7 +90,7 @@ For several identical start/destination pairs, inspect:
 The current qualitative result is that diverse selection produces the most
 natural seams. This is not yet a formal user study.
 
-## Changes on `experiments-fabien-viewer`
+## Changes on this experimental branch
 
 This branch starts from Yusuf's `panorama-viewer` commit `c315cc9` and keeps
 the viewer, curved seams, colour correction, multiband blending, map interface,
@@ -265,8 +264,8 @@ search to reduce graph-build time; omit it to build all four comparison modes.
 The panoramas downloaded by the `worldwalk/get_panos.py` experiment can be
 tested without replacing the R2-backed viewer dataset. A named profile keeps
 its source links, prepared images, embedding cache and graphs under
-`profiles/ordinary/` (gitignored). Run these commands from WSL in this
-repository:
+`profiles/ordinary/` (gitignored). Run these commands from the repository
+root:
 
 ```bash
 # Registers ../mapillary_data with hard links; it does not copy or modify the originals.
