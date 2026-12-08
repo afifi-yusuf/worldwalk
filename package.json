@@ -1,0 +1,34 @@
+{
+  "name": "worldwalk",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "prepare-data": "node scripts/prepare-data.mjs",
+    "import-local": "node scripts/import-local-panoramas.mjs",
+    "embed": "node scripts/embed.mjs",
+    "build-graph": "node scripts/build-graph.mjs",
+    "build-diverse": "node scripts/build-diverse.mjs",
+    "use-graph": "node scripts/use-graph.mjs",
+    "select-graph": "node scripts/select-graph.mjs",
+    "gallery-modes": "node scripts/retrieval-mode-gallery.mjs",
+    "gallery-panoramas": "node scripts/panorama-catalog-gallery.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "build-site": "node scripts/build-site.mjs",
+    "deploy": "node scripts/build-site.mjs && wrangler pages deploy dist --project-name worldwalk --branch main"
+  },
+  "dependencies": {
+    "@fontsource/barlow": "^5.3.0",
+    "@fontsource/barlow-condensed": "^5.3.0",
+    "mapbox-gl": "^3.7.0",
+    "three": "^0.169.0"
+  },
+  "devDependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "sharp": "^0.33.5",
+    "vite": "^5.4.10",
+    "wrangler": "^3.114.17"
+  }
+}
