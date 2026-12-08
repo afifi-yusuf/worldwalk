@@ -26,8 +26,9 @@
 // Which panoramas take part:
 //   - only ones with a position, in a city with at least MIN_CITY_PANOS left;
 //   - not partly black, dark, blurred or featureless (pixel checks);
-//   - appealing enough according to CLIP, and at most MAX_PER_CITY per city,
-//     best first, so landmarks and good streets win over car parks.
+//   - selection can use the legacy appeal ranking, a neutral deterministic
+//     cap, or technical-quality filtering followed by GPS + DINO diversity
+//     with a small scenic quota.
 //
 // In each mode every panorama keeps its best seam to each other city. Seams inside a city
 // are not kept: every seam in a journey should take you somewhere new.
@@ -39,6 +40,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { workspaceRoot } from './workspace.mjs';
 
 const WIDTH = 720; // analysis resolution: 0.5 degrees per pixel
 const HEIGHT = 360;
@@ -63,10 +65,23 @@ const DINO_SLOTS = 45; // must match scripts/embed.mjs
 const DINO_DIM = 384;
 const DINO_SCALE = (127 * 8) ** 2; // the descriptors are unit vectors stored as bytes
 // What each mode adds to the pixel term: [share of CLIP, share of DINOv2].
-const MODES = { pixels: [0, 0], clip: [1, 0], dino: [0, 1], both: [0.5, 0.5] };
+const ALL_MODES = { pixels: [0, 0], clip: [1, 0], dino: [0, 1], both: [0.5, 0.5] };
+const requestedModes = (process.env.GRAPH_MODES ?? Object.keys(ALL_MODES).join(',')).split(',').map((name) => name.trim()).filter(Boolean);
+for (const name of requestedModes) if (!ALL_MODES[name]) throw new Error(`Unknown graph mode "${name}".`);
+const MODES = Object.fromEntries(requestedModes.map((name) => [name, ALL_MODES[name]]));
 const TYPICAL_RMS = 0.06; // used to put the content term on the first stage's scale
 const MIN_APPEAL = Number(process.env.MIN_APPEAL ?? 0.5); // CLIP appeal below this is left out
-const MAX_PER_CITY = 70;
+const MAX_PER_CITY = Number(process.env.MAX_PER_CITY ?? 70);
+// This branch defaults to the selection that produced the best qualitative
+// seams in our experiments. Set SELECTION_MODE=appeal or ordinary to reproduce
+// the two earlier baselines.
+const SELECTION_MODE = process.env.SELECTION_MODE ?? 'diverse';
+if (!['appeal', 'ordinary', 'diverse'].includes(SELECTION_MODE)) throw new Error('SELECTION_MODE must be "appeal", "ordinary" or "diverse".');
+const MIN_QUALITY = Number(process.env.MIN_QUALITY ?? 0.35);
+const MIN_USABLE_VIEWS = Number(process.env.MIN_USABLE_VIEWS ?? 3);
+const SCENIC_PER_CITY = Number(process.env.SCENIC_PER_CITY ?? 10);
+const GRAPH_FILE = process.env.GRAPH_FILE ?? 'graph.json';
+if (!/^graph(?:-[a-zA-Z0-9_-]+)?\.json$/.test(GRAPH_FILE)) throw new Error('GRAPH_FILE must look like graph-name.json.');
 const MIN_CITY_PANOS = 4;
 // Panoramas that cannot give a believable seam are left out.
 const MAX_BLACK = 0.05; // share of the band that is black: half-sphere cameras, masks
@@ -189,7 +204,7 @@ if (!isMainThread) {
 const { default: sharp } = await import('sharp');
 const { TIME_ZONES } = await import('./landmarks.mjs');
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = workspaceRoot;
 const panosFile = path.join(root, 'public', 'panos.json');
 if (!fs.existsSync(panosFile)) {
   console.error('public/panos.json is missing. Run "npm run prepare-data" first.');
@@ -334,15 +349,32 @@ const clipDir = path.join(root, 'data', 'clip');
 const haveClip = fs.existsSync(path.join(clipDir, 'scores.json'));
 const scores = haveClip ? JSON.parse(fs.readFileSync(path.join(clipDir, 'scores.json'), 'utf8')) : {};
 if (!haveClip) console.log('  No CLIP data (run "npm run embed"): choosing and matching on pixels only.');
+if (SELECTION_MODE === 'diverse' && !everyPano.every((pano) => Number.isFinite(scores[pano.id]?.quality))) {
+  console.error('Diverse selection needs the new quality/scenic scores. Run "npm run embed" once, then rebuild the graph.');
+  process.exit(1);
+}
 
-const dropped = { 'without a position': 0, 'partly black': 0, dark: 0, 'blurred or featureless': 0, 'unappealing': 0, 'over the limit for their city': 0, 'in a city with too few left': 0 };
+// Load cached DINO seam descriptors early so diverse selection can use their
+// average as a compact panorama-level visual descriptor. The same bytes are
+// reused later for seam matching; no model runs here.
+const dinoDir = path.join(root, 'data', 'dino');
+let dinoAt = null, dinoAll = null;
+if (fs.existsSync(path.join(dinoDir, 'ids.json')) && fs.existsSync(path.join(dinoDir, 'seams.i8'))) {
+  const ids = JSON.parse(fs.readFileSync(path.join(dinoDir, 'ids.json'), 'utf8'));
+  dinoAt = new Map(ids.map((id, i) => [id, i]));
+  const bytes = fs.readFileSync(path.join(dinoDir, 'seams.i8'));
+  dinoAll = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+const dropped = { 'without a position': 0, 'partly black': 0, dark: 0, 'blurred or featureless': 0, 'low CLIP quality': 0, 'unappealing': 0, 'over the limit for their city': 0, 'in a city with too few left': 0 };
 const isPlaced = (pano) => !pano.placeholder && Number.isFinite(pano.lat) && Number.isFinite(pano.lon) && pano.place;
 const keep = everyPano.map((pano, p) => {
   if (!isPlaced(pano)) return dropped['without a position']++, false;
   const { black, brightness } = bandQuality(everyCells[p]);
   if (black > MAX_BLACK) return dropped['partly black']++, false;
   if (brightness < MIN_BRIGHTNESS) return dropped.dark++, false;
-  if (haveClip && !(scores[pano.id]?.appeal >= MIN_APPEAL)) return dropped.unappealing++, false;
+  if (SELECTION_MODE === 'appeal' && haveClip && !(scores[pano.id]?.appeal >= MIN_APPEAL)) return dropped.unappealing++, false;
+  if (SELECTION_MODE === 'diverse' && (scores[pano.id].quality < MIN_QUALITY || scores[pano.id].usableViews < MIN_USABLE_VIEWS)) return dropped['low CLIP quality']++, false;
   return true;
 });
 // Sharpness needs a larger copy of the image, so it is only measured for the
@@ -358,14 +390,77 @@ await Promise.all(
     }
   })
 );
-// The most appealing MAX_PER_CITY of each city; cities left with too few are dropped.
+// Appeal mode keeps the most appealing city members. Ordinary mode applies the
+// same cap deterministically. Diverse mode reserves a small, spatially varied
+// scenic set and fills the rest by combined GPS and DINO visual diversity.
 const appeal = (pano) => scores[pano.id]?.appeal ?? 0.5;
+const quality = (pano) => scores[pano.id]?.quality ?? 0.5;
+const scenic = (pano) => scores[pano.id]?.scenic ?? appeal(pano);
+const RAD = Math.PI / 180;
+const geoKm = (a, b) => {
+  const dLat = (a.lat - b.lat) * RAD, dLon = (a.lon - b.lon) * RAD;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * RAD) * Math.cos(b.lat * RAD) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(h));
+};
+const dinoVectors = new Map();
+function dinoVector(p) {
+  if (dinoVectors.has(p)) return dinoVectors.get(p);
+  const at = dinoAt?.get(everyPano[p].id);
+  if (at === undefined || !dinoAll) return null;
+  const vector = new Float32Array(DINO_DIM);
+  const from = at * DINO_SLOTS * DINO_DIM;
+  for (let slot = 0; slot < DINO_SLOTS; slot++) for (let d = 0; d < DINO_DIM; d++) vector[d] += dinoAll[from + slot * DINO_DIM + d];
+  let norm = 0;
+  for (const value of vector) norm += value * value;
+  norm = Math.sqrt(norm) || 1;
+  for (let d = 0; d < DINO_DIM; d++) vector[d] /= norm;
+  dinoVectors.set(p, vector);
+  return vector;
+}
+function diversity(a, b) {
+  const geo = Math.min(geoKm(everyPano[a], everyPano[b]) / 2, 1); // saturates at two kilometres
+  const x = dinoVector(a), y = dinoVector(b);
+  if (!x || !y) return geo;
+  let dot = 0;
+  for (let d = 0; d < DINO_DIM; d++) dot += x[d] * y[d];
+  const visual = Math.min(Math.max((1 - dot) / 0.35, 0), 1);
+  return 0.5 * geo + 0.5 * visual;
+}
+function fillDiverse(pool, selected, target, scenicWeight = 0) {
+  const chosen = new Set(selected);
+  while (selected.length < target) {
+    let best = -1, bestScore = -Infinity;
+    for (const p of pool) {
+      if (chosen.has(p)) continue;
+      const novelty = selected.length ? Math.min(...selected.map((q) => diversity(p, q))) : quality(everyPano[p]);
+      const score = (1 - scenicWeight) * novelty + scenicWeight * scenic(everyPano[p]);
+      if (score > bestScore || (score === bestScore && everyPano[p].id < everyPano[best]?.id)) (best = p), (bestScore = score);
+    }
+    if (best === -1) break;
+    selected.push(best);
+    chosen.add(best);
+  }
+  return selected;
+}
 {
   const byCity = new Map();
   everyPano.forEach((pano, p) => keep[p] && (byCity.get(pano.place) ?? byCity.set(pano.place, []).get(pano.place)).push(p));
-  for (const members of byCity.values()) {
-    members.sort((x, y) => appeal(everyPano[y]) - appeal(everyPano[x]));
-    for (const p of members.splice(MAX_PER_CITY)) (keep[p] = false), dropped['over the limit for their city']++;
+  for (const original of byCity.values()) {
+    let members = [...original];
+    if (members.length > MAX_PER_CITY && SELECTION_MODE === 'diverse') {
+      const scenicTarget = Math.min(SCENIC_PER_CITY, MAX_PER_CITY);
+      const scenicPool = [...members].sort((x, y) => scenic(everyPano[y]) - scenic(everyPano[x])).slice(0, Math.max(scenicTarget * 4, scenicTarget));
+      const selected = [];
+      fillDiverse(scenicPool, selected, scenicTarget, 0.35);
+      fillDiverse(members, selected, MAX_PER_CITY);
+      const chosen = new Set(selected);
+      members = selected;
+      for (const p of original) if (!chosen.has(p)) (keep[p] = false), dropped['over the limit for their city']++;
+    } else {
+      if (SELECTION_MODE === 'appeal') members.sort((x, y) => appeal(everyPano[y]) - appeal(everyPano[x]));
+      else members.sort((x, y) => everyPano[x].id.localeCompare(everyPano[y].id));
+      for (const p of members.splice(MAX_PER_CITY)) (keep[p] = false), dropped['over the limit for their city']++;
+    }
     if (members.length < MIN_CITY_PANOS) for (const p of members) (keep[p] = false), dropped['in a city with too few left']++;
   }
 }
@@ -432,16 +527,11 @@ if (haveClip) {
 }
 
 let dino = null;
-const dinoDir = path.join(root, 'data', 'dino');
-if (fs.existsSync(path.join(dinoDir, 'ids.json'))) {
-  const ids = JSON.parse(fs.readFileSync(path.join(dinoDir, 'ids.json'), 'utf8'));
-  const at = new Map(ids.map((id, i) => [id, i]));
-  if (panos.every((pano) => at.has(pano.id))) {
-    const bytes = fs.readFileSync(path.join(dinoDir, 'seams.i8'));
-    const all = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+if (dinoAt && dinoAll) {
+  if (panos.every((pano) => dinoAt.has(pano.id))) {
     const stride = DINO_SLOTS * DINO_DIM;
     dino = shared(Int8Array, n * stride);
-    panos.forEach((pano, i) => dino.set(all.subarray(at.get(pano.id) * stride, (at.get(pano.id) + 1) * stride), i * stride));
+    panos.forEach((pano, i) => dino.set(dinoAll.subarray(dinoAt.get(pano.id) * stride, (dinoAt.get(pano.id) + 1) * stride), i * stride));
   } else {
     console.log('  DINOv2 data does not cover every panorama (run "npm run embed"): leaving its modes out.');
   }
@@ -550,9 +640,14 @@ for (let i = 0; i < names.length; i++) {
 const cities = cityNames.map((name, c) => {
   const members = panos.map((_, i) => i).filter((i) => city[i] === c);
   const mean = (key) => members.reduce((sum, i) => sum + panos[i][key], 0) / members.length;
-  // The face of the city: its most appealing panorama, a landmark if it has one.
+  // Appeal mode preserves its legacy landmark bonus. Diverse mode may use a
+  // scenic panorama for the city card, but that choice does not affect routes.
   const rank = (i) => appeal(panos[i]) + (panos[i].landmark ? 0.2 : 0);
-  const hero = members.reduce((x, y) => (rank(y) > rank(x) ? y : x));
+  const hero = SELECTION_MODE === 'appeal'
+    ? members.reduce((x, y) => (rank(y) > rank(x) ? y : x))
+    : SELECTION_MODE === 'diverse'
+      ? members.reduce((x, y) => (scenic(panos[y]) > scenic(panos[x]) ? y : x))
+      : members[0];
   return { name, lat: Number(mean('lat').toFixed(4)), lon: Number(mean('lon').toFixed(4)), tz: TIME_ZONES[name] ?? null, count: members.length, hero };
 });
 
@@ -567,20 +662,25 @@ const nodes = panos.map((pano, i) => {
     ...(pano.landmark ? { landmark: pano.landmark, landmarkBearing: pano.landmarkBearing, landmarkMetres: pano.landmarkMetres } : {}),
     credit: pano.credit,
     captured: pano.captured,
+    quality: Number(quality(pano).toFixed(3)),
+    scenic: Number(scenic(pano).toFixed(3)),
+    // Backward compatibility for legacy appeal-mode graphs.
     appeal: Number(appeal(pano).toFixed(3)),
-    // Heading (degrees from the image centre) of the panorama's best view.
-    best: score ? score.best * (360 / CLIP_VIEWS) - 180 : 0,
+    // Journeys open toward the clearest direction, not the most touristy one.
+    best: score ? (score.bestQuality ?? score.best) * (360 / CLIP_VIEWS) - 180 : 0,
+    bestScenic: score ? (score.bestScenic ?? score.best) * (360 / CLIP_VIEWS) - 180 : 0,
   };
 });
 
 console.log(cities.map((c) => `${c.name} ${c.count}`).join(', '));
 
 fs.writeFileSync(
-  path.join(root, 'public', 'graph.json'),
+  path.join(root, 'public', GRAPH_FILE),
   JSON.stringify({
     measure: 'seam-strip RMS difference + weighted (1 - model similarity); stored x 10000, lower is better',
     weights: { clip: CLIP_WEIGHT, dino: dinoWeight },
     stripDegrees: STRIP_CELLS * CELL_DEG,
+    selectionMode: SELECTION_MODE,
     leftOut: dropped,
     cities,
     nodes,
@@ -588,4 +688,4 @@ fs.writeFileSync(
     modes,
   })
 );
-console.log(`Wrote public/graph.json (${n} panoramas, ${cities.length} cities).`);
+console.log(`Wrote public/${GRAPH_FILE} (${n} panoramas, ${cities.length} cities; ${SELECTION_MODE} selection).`);

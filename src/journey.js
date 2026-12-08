@@ -22,8 +22,11 @@ const KM_PER_HOP = 2000;
 const MAX_HOPS = 7;
 const DULL = 0.06; // cost of a stop with no appeal at all
 const PLAIN = 0.012; // cost of a stop that is not beside a landmark
+const QUALITY = 0.01; // small penalty for a technically weaker but still accepted stop
+const SCENIC_ENDPOINT = 0.003; // tiny scenic tie-breaker, only where a journey starts or ends
 const WANDER = 0.2; // cost of flying one whole extra direct-distance
 const WAIT = 0.03; // cost of a full extra turn inside one stop
+const NEAR_BEST = 0.05; // randomly choose a route no more than 5% above the cheapest
 
 const mod = (n, m) => ((n % m) + m) % m;
 
@@ -44,20 +47,31 @@ export function createPlanner(graph) {
 
   const cityKm = cities.map((a) => cities.map((b) => distanceKm(a, b)));
   const dwell = (e, f) => MIN_DWELL + mod(edgeExit[f] - edgeEntry[e] - MIN_DWELL, 360);
+  const previousRoute = new Map(); // journey request -> node sequence, to avoid an immediate repeat
 
   // from, to: city indices. options.start: a panorama to start from (when
-  // carrying on from where you are); options.vary: 0..1, how much to shake the
-  // costs so that asking again gives a different route.
+  // carrying on from where you are). Among routes within NEAR_BEST of the
+  // cheapest valid route, one is chosen randomly. The previous route for the
+  // same request is avoided when another near-best route exists.
   function plan(from, to, options = {}) {
     if (from === to) return null;
     const direct = cityKm[from][to];
     const wanted = Math.max(2, Math.min(MAX_HOPS, Math.round(direct / KM_PER_HOP) + 2));
-    const shake = options.vary ? Float32Array.from({ length: E }, () => 1 + options.vary * (Math.random() - 0.5)) : null;
-    const w = (e) => (shake ? cost[e] * shake[e] : cost[e]);
     const scale = Math.max(direct, 1000);
     const wander = (b, c) => (WANDER * (cityKm[b][c] + cityKm[c][to] - cityKm[b][to])) / scale;
-    // A stop costs more the less appealing it is, and a little more if it is not at a landmark.
-    const dull = (i) => DULL * (1 - nodes[i].appeal) + (nodes[i].landmarkMetres <= 320 ? 0 : PLAIN);
+    // Diverse mode keeps technical quality separate from scenic appeal. It
+    // never rewards landmark proximity, and scenery is only a tiny endpoint
+    // tie-breaker. Legacy appeal graphs retain their original behaviour.
+    const stopPenalty = graph.selectionMode === 'ordinary'
+      ? () => 0
+      : graph.selectionMode === 'diverse'
+        ? (i) => QUALITY * (1 - (nodes[i].quality ?? 1))
+        : (i) => DULL * (1 - nodes[i].appeal) + (nodes[i].landmarkMetres <= 320 ? 0 : PLAIN);
+    const endpointPenalty = graph.selectionMode === 'diverse'
+      ? (i) => stopPenalty(i) + SCENIC_ENDPOINT * (1 - (nodes[i].scenic ?? 0.5))
+      : graph.selectionMode === 'ordinary'
+        ? () => 0
+        : (i) => 3 * stopPenalty(i);
 
     // The wanted length first, then shorter ones, then one longer.
     const lengths = [wanted];
@@ -72,7 +86,7 @@ export function createPlanner(graph) {
         for (let e = edgeStart[a]; e < edgeStart[a + 1]; e++) {
           const c = nodes[edgeTo[e]].city;
           if ((c === to) !== (hops === 1) || c === from) continue;
-          reach[e] = 3 * dull(a) + w(e) + wander(from, c); // and set off from somewhere worth seeing
+          reach[e] = endpointPenalty(a) + cost[e] + wander(from, c);
         }
       }
       for (let h = 2; h <= hops; h++) {
@@ -91,32 +105,56 @@ export function createPlanner(graph) {
               if (total < best) (best = total), (bestE = e);
             }
             if (bestE === -1) continue;
-            next[f] = best + w(f) + dull(b) + wander(cityB, cityC);
+            next[f] = best + cost[f] + stopPenalty(b) + wander(cityB, cityC);
             via[f] = bestE;
           }
         }
         back.push(via);
         reach = next;
       }
-      let last = -1;
+      const endings = [];
       for (let e = 0; e < E; e++) {
         if (reach[e] === Infinity) continue;
-        const total = reach[e] + 3 * dull(edgeTo[e]); // arrive somewhere worth arriving
-        if (last === -1 || total < reach[last] + 3 * dull(edgeTo[last])) last = e;
+        const total = reach[e] + endpointPenalty(edgeTo[e]);
+        endings.push({ last: e, total });
       }
-      if (last === -1) continue;
+      endings.sort((a, b) => a.total - b.total);
 
-      const edges = [last];
-      for (let h = back.length - 1; h >= 0; h--) edges.unshift(back[h][edges[0]]);
-      // A city twice in one trip reads as a mistake; try another length.
-      const visited = [nodes[edgeFrom[edges[0]]].city, ...edges.map((e) => nodes[edgeTo[e]].city)];
-      if (new Set(visited).size !== visited.length && hops !== 1) continue;
+      // Each possible final edge already holds the cheapest chain that reaches
+      // it. Recover the distinct valid chains that are within 5% of the best
+      // one; this adds diversity without running the graph search repeatedly.
+      const candidates = [];
+      const signatures = new Set();
+      let best = Infinity;
+      for (const ending of endings) {
+        if (best < Infinity && ending.total > best * (1 + NEAR_BEST)) break;
+        const edges = [ending.last];
+        for (let h = back.length - 1; h >= 0; h--) edges.unshift(back[h][edges[0]]);
+        const visited = [nodes[edgeFrom[edges[0]]].city, ...edges.map((e) => nodes[edgeTo[e]].city)];
+        // A city twice in one trip reads as a mistake.
+        if (new Set(visited).size !== visited.length && hops !== 1) continue;
+        if (best === Infinity) best = ending.total;
+        if (ending.total > best * (1 + NEAR_BEST)) break;
+        const signature = [edgeFrom[edges[0]], ...edges.map((e) => edgeTo[e])].join('>');
+        if (signatures.has(signature)) continue;
+        signatures.add(signature);
+        candidates.push({ edges, visited, signature, total: ending.total });
+      }
+      if (!candidates.length) continue;
 
+      const request = `${from}>${to}@${options.start ?? '*'}`;
+      const alternatives = candidates.filter((candidate) => candidate.signature !== previousRoute.get(request));
+      const pool = alternatives.length ? alternatives : candidates;
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      previousRoute.set(request, chosen.signature);
+
+      const { edges, visited } = chosen;
+      const last = edges.at(-1);
       const stops = edges.map((e) => ({ node: edgeFrom[e], exit: edgeExit[e], entry: edgeEntry[e], cost: cost[e] }));
       stops.push({ node: edgeTo[last] });
       let km = 0;
       for (let i = 1; i < stops.length; i++) km += distanceKm(nodes[stops[i - 1].node], nodes[stops[i].node]);
-      return { stops, km, from, to, cities: visited };
+      return { stops, km, from, to, cities: visited, routeCost: chosen.total, alternatives: candidates.length };
     }
     return null;
   }

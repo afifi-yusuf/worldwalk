@@ -29,13 +29,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import sharp from 'sharp';
+import { workspaceRoot } from './workspace.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = workspaceRoot;
 const out = path.join(root, 'public', 'panos');
-const W = 4096;
+const W = Number(process.env.PANORAMA_WIDTH ?? 4096);
+if (!Number.isInteger(W) || W < 1024 || W % 2) throw new Error('PANORAMA_WIDTH must be an even integer of at least 1024.');
 const H = W / 2;
 const MAX_TILT = 25;
-const VERSION = '2'; // bump when the copies need rebuilding (2: levelled)
+const VERSION = `2:${W}`; // format version plus output resolution
 
 // ---- worker: one panorama at a time ------------------------------------------
 

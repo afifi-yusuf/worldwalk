@@ -30,6 +30,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { AutoModel, AutoTokenizer, CLIPTextModelWithProjection, CLIPVisionModelWithProjection, Tensor } from '@huggingface/transformers';
+import { workspaceRoot } from './workspace.mjs';
 
 export const VIEWS = 12;
 export const DIM = 512;
@@ -45,7 +46,35 @@ const VIEW_FOV = 80; // degrees, horizontal and vertical
 const SRC_W = 1536, SRC_H = 768;
 const BATCH_PANOS = 4;
 
-const GOOD = [
+// Technical usability is deliberately separate from scenic appeal. Ordinary
+// roads, motorways, vegetation and alleys are not quality failures: they can
+// make excellent transitions. The quality score only asks whether a view is
+// clear and usable.
+const QUALITY_GOOD = [
+  'a clear sharp street-level photograph',
+  'a well-exposed outdoor street scene in daylight',
+  'an unobstructed open view of a road and its surroundings',
+  'a street scene with a visible road, buildings and horizon',
+  'an ordinary residential street photographed clearly',
+  'an urban road with clear perspective lines',
+];
+const QUALITY_BAD = [
+  'a blurry or badly out-of-focus photograph',
+  'the roof of a car blocking the photograph',
+  'the inside of a vehicle',
+  'a bicycle helmet blocking the photograph',
+  'a blank wall filling most of the photograph',
+  'a dark tunnel',
+  'a very dark photograph at night',
+  'an indoor room',
+  'an extremely overexposed photograph',
+  'a close-up pole or pillar blocking the view',
+  'a large object immediately in front of the camera',
+  'construction barriers or scaffolding blocking the view',
+  'a broken or heavily masked panorama',
+];
+
+const SCENIC = [
   'a famous landmark',
   'a monument',
   'a grand historic building',
@@ -60,31 +89,20 @@ const GOOD = [
   'a neon-lit city street',
   'a palace with gardens',
 ];
-const BAD = [
-  'a blurry photo',
-  'the roof of a car',
-  'the inside of a vehicle',
-  'a bicycle helmet',
-  'a blank wall',
+const ORDINARY = [
+  'an ordinary urban road',
+  'a residential street',
+  'a suburban street',
+  'a normal commercial street',
+  'a street in an office district',
   'a car park',
   'a motorway with traffic',
-  'a dark tunnel',
-  'a construction site with fences',
-  'a dull suburban road',
   'an empty road in the countryside',
-  'the side of a truck or a bus',
-  'a dark photo at night',
-  'an indoor room',
-  'a plain office block',
-  'trees and bushes blocking the view',
-  'an overexposed white sky',
-  'a close-up of a pole, a pillar or a post',
-  'something right in front of the camera blocking the view',
-  'a narrow dark alley',
-  'scaffolding',
+  'a tree-lined road',
+  'a narrow city street',
 ];
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = workspaceRoot;
 const dir = path.join(root, 'data', 'clip');
 const idsFile = path.join(dir, 'ids.json');
 const viewsFile = path.join(dir, 'views.f32');
@@ -276,41 +294,65 @@ async function main() {
     }
   }
 
-  // ---- appeal of each view ----
+  // ---- technical quality and scenic appeal of each view ----
   const tokenizer = await AutoTokenizer.from_pretrained(MODEL);
   const text = await CLIPTextModelWithProjection.from_pretrained(MODEL, { dtype: 'fp32' });
-  const phrases = [...GOOD, ...BAD].map((p) => `a photo of ${p}`);
+  const groups = [QUALITY_GOOD, QUALITY_BAD, SCENIC, ORDINARY];
+  const phrases = groups.flat().map((p) => `a photo of ${p}`);
   const { text_embeds } = await text(tokenizer(phrases, { padding: true, truncation: true }));
   const prompts = phrases.map((_, i) => {
     const e = Float32Array.from(text_embeds.data.slice(i * DIM, (i + 1) * DIM));
     const norm = Math.hypot(...e);
     return e.map((v) => v / norm);
   });
+  const offsets = [];
+  let offset = 0;
+  for (const group of groups) (offsets.push(offset), offset += group.length);
+  const probability = (mine, view, positive, negative) => {
+    const from = offsets[positive], to = from + groups[positive].length;
+    const negativeFrom = offsets[negative], negativeTo = negativeFrom + groups[negative].length;
+    const indices = [...Array(to - from).keys()].map((i) => from + i).concat([...Array(negativeTo - negativeFrom).keys()].map((i) => negativeFrom + i));
+    const logits = indices.map((i) => {
+      let dot = 0;
+      for (let d = 0; d < DIM; d++) dot += prompts[i][d] * mine[view * DIM + d];
+      return 100 * dot;
+    });
+    const top = Math.max(...logits);
+    const weights = logits.map((logit) => Math.exp(logit - top));
+    const positiveWeight = weights.slice(0, to - from).reduce((a, b) => a + b, 0);
+    return positiveWeight / weights.reduce((a, b) => a + b, 0);
+  };
+  const upperHalfMean = (values) => {
+    const sorted = [...values].sort((a, b) => b - a);
+    return sorted.slice(0, VIEWS / 2).reduce((a, b) => a + b, 0) / (VIEWS / 2);
+  };
+  const bestOf = (values) => values.reduce((best, value, i) => (value > values[best] ? i : best), 0);
 
   const scores = {};
   for (const pano of panos) {
     const mine = known.get(pano.id);
     if (!mine) continue;
-    const views = [];
+    const qualityViews = [], scenicViews = [];
     for (let v = 0; v < VIEWS; v++) {
-      const logits = prompts.map((prompt) => {
-        let dot = 0;
-        for (let d = 0; d < DIM; d++) dot += prompt[d] * mine[v * DIM + d];
-        return 100 * dot;
-      });
-      const top = Math.max(...logits);
-      const weights = logits.map((l) => Math.exp(l - top));
-      const total = weights.reduce((a, b) => a + b, 0);
-      views.push(Number((weights.slice(0, GOOD.length).reduce((a, b) => a + b, 0) / total).toFixed(3)));
+      qualityViews.push(Number(probability(mine, v, 0, 1).toFixed(3)));
+      scenicViews.push(Number(probability(mine, v, 2, 3).toFixed(3)));
     }
-    let best = 0;
-    for (let v = 1; v < VIEWS; v++) if (views[v] > views[best]) best = v;
-    const sorted = [...views].sort((a, b) => b - a);
+    const bestQuality = bestOf(qualityViews);
+    const bestScenic = bestOf(scenicViews);
+    const quality = Number(upperHalfMean(qualityViews).toFixed(3));
+    const scenic = Number(upperHalfMean(scenicViews).toFixed(3));
     scores[pano.id] = {
-      views,
-      best,
-      // A panorama is judged on its better half: nobody minds one dull direction.
-      appeal: Number((sorted.slice(0, VIEWS / 2).reduce((a, b) => a + b, 0) / (VIEWS / 2)).toFixed(3)),
+      qualityViews,
+      scenicViews,
+      bestQuality,
+      bestScenic,
+      quality,
+      scenic,
+      usableViews: qualityViews.filter((value) => value >= 0.5).length,
+      // Backward-compatible names for older graph/gallery code.
+      views: scenicViews,
+      best: bestQuality,
+      appeal: scenic,
     };
   }
   fs.writeFileSync(scoresFile, JSON.stringify(scores));
@@ -322,11 +364,11 @@ async function main() {
   let made = 0;
   for (const pano of panos) {
     const score = scores[pano.id];
-    const key = `${pano.id}:${score?.best}`;
+    const key = `quality-v1:${pano.id}:${score?.bestQuality}`;
     if (!score || stamped.has(key)) continue;
     const src = await sharp(path.join(root, 'public', 'panos', `${pano.id}.jpg`)).resize(SRC_W, SRC_H, { fit: 'fill' }).removeAlpha().raw().toBuffer();
     const out = Buffer.alloc(TW * TH * 3);
-    renderView(src, viewHeading(score.best), 90, TW, TH, out, (o, x, y, r, g, b) => {
+    renderView(src, viewHeading(score.bestQuality), 90, TW, TH, out, (o, x, y, r, g, b) => {
       const i = (y * TW + x) * 3;
       o[i] = r;
       o[i + 1] = g;
@@ -338,9 +380,13 @@ async function main() {
   }
   fs.writeFileSync(stamp, JSON.stringify([...stamped]));
 
-  const appeals = Object.values(scores).map((s) => s.appeal).sort((a, b) => a - b);
-  const at = (q) => appeals[Math.floor(q * (appeals.length - 1))];
-  console.log(`Scored ${appeals.length} panoramas; appeal 10th percentile ${at(0.1)}, median ${at(0.5)}, 90th ${at(0.9)}. ${made} thumbnails redrawn.`);
+  const percentile = (values, q) => values[Math.floor(q * (values.length - 1))];
+  const qualities = Object.values(scores).map((s) => s.quality).sort((a, b) => a - b);
+  const scenic = Object.values(scores).map((s) => s.scenic).sort((a, b) => a - b);
+  console.log(
+    `Scored ${qualities.length} panoramas; quality 10th/median/90th ${percentile(qualities, 0.1)}/${percentile(qualities, 0.5)}/${percentile(qualities, 0.9)}, ` +
+    `scenic ${percentile(scenic, 0.1)}/${percentile(scenic, 0.5)}/${percentile(scenic, 0.9)}. ${made} thumbnails redrawn.`
+  );
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
