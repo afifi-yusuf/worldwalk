@@ -10,6 +10,7 @@ import { SEAM_REACH, SEAM_ROWS, fitSeam } from './seam.js';
 import { initMap } from './map.js';
 import { initPlanner } from './planner.js';
 import { initXr } from './xr.js';
+import { initMotion } from './motion.js';
 
 // The viewer treats rotation as a line, not a circle: `travel` is the
 // unwrapped heading in radians and keeps growing as you turn. A journey cuts
@@ -549,6 +550,11 @@ function travelToSegment(k) {
 
 const keys = new Set();
 let drag = null;
+// On a phone: hold it up and turn around (motion.js).
+const motion = initMotion({
+  button: document.getElementById('motion'),
+  onEnable: () => (ui.autoRotate.checked = false),
+});
 
 canvas.addEventListener('pointerdown', (e) => {
   if (mode !== 'travel') return;
@@ -826,7 +832,13 @@ function render(now, xrFrame) {
 
   // In a headset, turning your head is travelling: it moves the travel line
   // exactly as far as the head turned, so the picture stays fixed in the room.
-  const turned = xr.update(xrFrame, dt);
+  let turned = xr.update(xrFrame, dt);
+  // Turning the phone moves the travel line the same way, once a trip is under way.
+  const phoneTurned = motion.update(dt);
+  if (motion.active && !xr.active && mode === 'travel') {
+    turned += phoneTurned;
+    state.pitch = clamp(motion.pitch, -40 * DEG, 75 * DEG);
+  }
   if (turn) {
     turn.from += turned;
     turn.to += turned;
@@ -931,6 +943,7 @@ if (import.meta.env.DEV) {
     render,
     route: () => route,
     xr,
+    motion,
     vr: (yaw, pitch, at) => xr.preview(yaw, pitch, state.fov / DEG, canvas.clientWidth / canvas.clientHeight, at),
   };
 }
