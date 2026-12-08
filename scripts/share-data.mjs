@@ -3,6 +3,10 @@
 //   node scripts/share-data.mjs pull              everything the viewer needs: the upright 4096 px
 //                                                 panoramas, thumbnails, panos.json, graph.json and the
 //                                                 CLIP data. After it, `npm run dev` just works.
+//   node scripts/share-data.mjs pull --viewer     just what the viewer shows: graph.json and the
+//                                                 panoramas in it, with their thumbnails and depth
+//                                                 maps (about a third of the panoramas; the rest
+//                                                 only matter for building the graph)
 //   node scripts/share-data.mjs pull --originals  the full-size originals of the first 1,200 panoramas
 //   node scripts/share-data.mjs push [--originals]  upload (needs `wrangler login` on the account
 //                                                 that owns the bucket)
@@ -30,6 +34,7 @@ const PARALLEL = 5;
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const originals = process.argv.includes('--originals');
+const viewerOnly = process.argv.includes('--viewer');
 const sentFile = path.join(root, 'data', '.r2-sent'); // one "key<TAB>bytes" line per object in the bucket
 const TYPES = { '.jpg': 'image/jpeg', '.png': 'image/png', '.json': 'application/json', '.csv': 'text/csv' };
 const typeOf = (file) => TYPES[path.extname(file)] ?? 'application/octet-stream';
@@ -175,9 +180,13 @@ async function pull() {
     keys = csv.split(/\r?\n/).slice(1).filter((l) => l.trim()).map((l) => `mapillary/${l.split(',')[1]}`);
   } else {
     keys = (await get('web/files.txt')).toString('utf8').split('\n').filter(Boolean);
+    if (viewerOnly) {
+      const shown = new Set(JSON.parse((await get('web/graph.json')).toString('utf8')).nodes.map((n) => n.id));
+      keys = keys.filter((key) => key === 'web/graph.json' || (key.startsWith('web/panos/') && shown.has(path.basename(key).split('.')[0])));
+    }
   }
   // Small files (lists, the graph) are always refreshed; images are kept if present.
-  const todo = keys.filter((key) => !key.endsWith('.jpg') || !fs.existsSync(target(key)));
+  const todo = keys.filter((key) => !/\.(jpg|png)$/.test(key) || !fs.existsSync(target(key)));
   console.log(`Downloading ${todo.length} files (${keys.length - todo.length} already here)`);
   const failed = await pool(todo, async (key) => {
     const file = target(key);
