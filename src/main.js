@@ -30,6 +30,11 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 const placeholder = new THREE.DataTexture(new Uint8Array([10, 10, 11, 255]), 1, 1);
 placeholder.colorSpace = THREE.SRGBColorSpace;
 placeholder.needsUpdate = true;
+// Depth for a panorama that has none yet: everything infinitely far, which
+// draws it exactly as without depth.
+const flat = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat);
+flat.needsUpdate = true;
+const MAX_DISPARITY = 1 / 0.75; // as in scripts/depth.mjs: 255 in a depth map means 0.75 m away
 const straight = new THREE.DataTexture(new Uint8Array([128]), 1, 1, THREE.RedFormat);
 straight.needsUpdate = true;
 
@@ -54,6 +59,11 @@ const material = new THREE.ShaderMaterial({
     uYaw: { value: 0 },
     uPitch: { value: 0 },
     uHeadYaw: { value: 0 }, // in a headset: where the head faces in the room (xr.js)
+    uDepthA: { value: flat }, // in a headset: each panorama's inverse depth (scripts/depth.mjs)
+    uDepthB: { value: flat },
+    uMaxDisparity: { value: MAX_DISPARITY },
+    uParallax: { value: 1 },
+    uCentre: { value: new THREE.Vector3() }, // where in the room the panoramas were taken from
     uTanHalfFov: { value: 1 },
     uAspect: { value: 1 },
     uSeam: { value: 0 }, // seam heading relative to the view centre
@@ -105,7 +115,9 @@ const material = new THREE.ShaderMaterial({
     varying vec2 vUv;
     #ifdef XR
     varying vec3 vWorldDir;
-    uniform float uHeadYaw;
+    uniform float uHeadYaw, uMaxDisparity, uParallax;
+    uniform sampler2D uDepthA, uDepthB;
+    uniform vec3 uCentre;
     #endif
 
     const float PI = 3.141592653589793;
@@ -114,6 +126,26 @@ const material = new THREE.ShaderMaterial({
     vec2 panoUv(float lon, float lat) {
       return vec2(fract(lon / (2.0 * PI) + 0.5), lat / PI + 0.5);
     }
+
+    #ifdef XR
+    // Where in a panorama the ray from an eye at offset e (from where the
+    // panorama was taken) along r lands. The point on the ray as far away as
+    // the depth map says in its current direction gives a better direction;
+    // three rounds settle it, since an eye is never far off-centre next to
+    // the distances in a street. shift turns a room heading into the
+    // panorama's longitude. With e = 0 this is exactly r.
+    vec2 throughDepth(sampler2D depth, float shift, vec3 e, vec3 r) {
+      vec3 d = r;
+      float er = dot(e, r), ee = dot(e, e);
+      for (int i = 0; i < 3; i++) {
+        float disparity = textureLod(depth, panoUv(atan(d.x, -d.z) + shift, asin(clamp(d.y, -1.0, 1.0))), 0.0).r * uMaxDisparity;
+        float far = 1.0 / max(disparity, 1e-3);
+        float t = -er + sqrt(max(er * er - ee + far * far, 0.0));
+        d = normalize(e + t * r);
+      }
+      return panoUv(atan(d.x, -d.z) + shift, asin(clamp(d.y, -1.0, 1.0)));
+    }
+    #endif
 
     // 0 before the seam, 1 after it, smooth over a band "width" radians wide.
     float crossing(float past, float width) {
@@ -147,6 +179,16 @@ const material = new THREE.ShaderMaterial({
 
       vec2 uvA = panoUv(lon + uOffsetA, lat);
       vec2 uvB = panoUv(lon + uOffsetB, lat);
+      #ifdef XR
+        // Each eye sees the street from where it is: the two eyes' views
+        // differ (depth), and leaning moves near things more than far ones.
+        // The seam stays where it is on the view; only what each side shows moves.
+        vec3 eye = cameraPosition - uCentre; // xr.js keeps the head within reach of the centre
+        if (uParallax > 0.5) {
+          uvA = throughDepth(uDepthA, uYaw - uHeadYaw + uOffsetA, eye, dir);
+          uvB = throughDepth(uDepthB, uYaw - uHeadYaw + uOffsetB, eye, dir);
+        }
+      #endif
       vec3 a = textureLod(uPanoA, uvA, 0.0).rgb * ga;
       vec3 b = textureLod(uPanoB, uvB, 0.0).rgb * gb;
       vec3 color;
@@ -209,7 +251,16 @@ const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
 quad.frustumCulled = false;
 scene.add(quad);
 const camera = new THREE.Camera();
-const xr = initXr({ renderer, material, geometry: quad.geometry, button: document.getElementById('enterVr') });
+const xr = initXr({
+  renderer,
+  material,
+  geometry: quad.geometry,
+  button: document.getElementById('enterVr'),
+  onSelect: () => {
+    const depth = document.getElementById('depth');
+    depth.checked = !depth.checked;
+  },
+});
 
 // ---- state -----------------------------------------------------------------
 
@@ -309,12 +360,35 @@ function textureFor(pano) {
   return entry.ready ? entry.texture : placeholder;
 }
 
+// A panorama's depth map (scripts/depth.mjs), asked for only in a headset.
+// Until it arrives, or if there is none, the panorama is drawn flat.
+function depthFor(pano) {
+  const entry = cache.get(pano.id);
+  if (!entry) return flat;
+  if (!entry.depth) {
+    entry.depth = {};
+    loader.load(
+      `${PANO_BASE}/depth/${pano.id}.png`,
+      (texture) => {
+        texture.wrapS = THREE.RepeatWrapping;
+        texture.generateMipmaps = false;
+        texture.minFilter = THREE.LinearFilter;
+        entry.depth.texture = texture;
+      },
+      undefined,
+      () => {} // no depth map yet: it stays flat
+    );
+  }
+  return entry.depth.texture ?? flat;
+}
+
 function evict(keep) {
   if (cache.size <= MAX_TEXTURES) return;
   for (const [id, entry] of cache) {
     if (cache.size <= MAX_TEXTURES) break;
     if (keep.has(id) || !entry.ready) continue;
     entry.texture.dispose();
+    entry.depth?.texture?.dispose();
     cache.delete(id);
   }
 }
@@ -370,6 +444,7 @@ const ui = {
   curved: $('curved'),
   matchColour: $('matchColour'),
   sweep: $('sweep'),
+  depth: $('depth'),
   look: $('look'),
   lookName: $('lookName'),
   replan: $('replan'),
@@ -810,6 +885,9 @@ function render(now, xrFrame) {
   evict(keep);
 
   if (xr.active) {
+    u.uDepthA.value = depthFor(before);
+    u.uDepthB.value = depthFor(after);
+    u.uParallax.value = ui.depth.checked ? 1 : 0;
     xr.show(mode === 'travel' ? headsetLines(current) : null);
     renderer.render(xr.scene, xr.camera);
   } else {
@@ -834,15 +912,17 @@ function render(now, xrFrame) {
 }
 
 // For poking at the viewer from the browser console while developing.
-// `worldwalk.vr(yaw, pitch)` draws the headset's view on the screen, with the
-// head turned yaw degrees right and pitch degrees up; `worldwalk.vr(null)` ends it.
+// `worldwalk.vr(yaw, pitch, [x, y, z])` draws the headset's view on the
+// screen, with the head turned yaw degrees right and pitch degrees up, and
+// leaning [x, y, z] metres from where the panorama was taken;
+// `worldwalk.vr(null)` ends it.
 if (import.meta.env.DEV) {
   window.worldwalk = {
     state,
     render,
     route: () => route,
     xr,
-    vr: (yaw, pitch) => xr.preview(yaw, pitch, state.fov / DEG, canvas.clientWidth / canvas.clientHeight),
+    vr: (yaw, pitch, at) => xr.preview(yaw, pitch, state.fov / DEG, canvas.clientWidth / canvas.clientHeight, at),
   };
 }
 

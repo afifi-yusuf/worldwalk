@@ -17,9 +17,10 @@ const DEG = Math.PI / 180;
 const TAU = 2 * Math.PI;
 const SNAP = 30 * DEG; // one flick of the thumbstick
 const JUMP = 45 * DEG; // a bigger change in one frame is a recentre or lost tracking, not a turn
+const REACH = 0.5; // metres you can lean away before the street comes with you
 const wrap = (a) => ((((a + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
 
-export function initXr({ renderer, material, geometry, button }) {
+export function initXr({ renderer, material, geometry, button, onSelect }) {
   renderer.xr.enabled = true;
   // Only the head's orientation matters, so the simplest space will do.
   renderer.xr.setReferenceSpaceType('local');
@@ -44,11 +45,14 @@ export function initXr({ renderer, material, geometry, button }) {
 
   let lastYaw = null;
   let previewing = false;
+  // The panoramas were taken from where your head was when you came in;
+  // with depth, leaning away from there moves you through the street.
+  let centred = false;
   const stickHeld = new WeakMap();
   const quaternion = new THREE.Quaternion();
   const euler = new THREE.Euler();
   const position = new THREE.Vector3();
-  const ORIGIN = new THREE.Vector3();
+  const offset = new THREE.Vector3();
 
   // Heading of the head, to the right of the space's forward, ignoring pitch and roll.
   function headOf(q, at) {
@@ -57,7 +61,7 @@ export function initXr({ renderer, material, geometry, button }) {
   }
 
   function head(frame) {
-    if (!renderer.xr.isPresenting) return previewing ? headOf(camera.quaternion, ORIGIN) : null;
+    if (!renderer.xr.isPresenting) return previewing ? headOf(camera.quaternion, camera.position) : null;
     const pose = frame?.getViewerPose(renderer.xr.getReferenceSpace());
     if (!pose) return null;
     const { orientation: o, position: p } = pose.transform;
@@ -104,8 +108,13 @@ export function initXr({ renderer, material, geometry, button }) {
   });
   renderer.xr.addEventListener('sessionstart', () => {
     lastYaw = null;
+    centred = false;
     hud.reset();
     label();
+    // The trigger switches depth off and on, to show what it adds.
+    if (onSelect) renderer.xr.getSession().addEventListener('select', onSelect);
+    // Recentring moves the room under you: the panoramas move with it.
+    renderer.xr.getReferenceSpace()?.addEventListener?.('reset', () => (centred = false));
   });
   renderer.xr.addEventListener('sessionend', () => {
     lastYaw = null;
@@ -130,6 +139,15 @@ export function initXr({ renderer, material, geometry, button }) {
         if (Math.abs(d) < JUMP) turned += d;
       }
       lastYaw = now.yaw;
+      const centre = material.uniforms.uCentre.value;
+      if (!centred) {
+        centre.copy(now.position);
+        centred = true;
+      }
+      // Beyond REACH the centre is dragged along behind the head, so the
+      // street comes with you; both eyes keep their own places, and so depth.
+      const away = offset.subVectors(now.position, centre).length();
+      if (away > REACH) centre.addScaledVector(offset, 1 - REACH / away);
       if (renderer.xr.isPresenting) turned += snapTurns(renderer.xr.getSession());
       material.uniforms.uHeadYaw.value = now.yaw;
       hud.follow(now, dt);
@@ -138,10 +156,14 @@ export function initXr({ renderer, material, geometry, button }) {
     show: (lines) => hud.show(lines),
     // A development aid for working without a headset: draw the headset's
     // path on the screen, with the stand-in head looking yaw degrees to the
-    // right and pitch degrees up. preview(null) goes back to the normal view.
-    preview(yaw, pitch = 0, fov = 70, aspect = 1) {
+    // right and pitch degrees up, and standing at [x, y, z] metres from where
+    // the panoramas were taken. preview(null) goes back to the normal view.
+    preview(yaw, pitch = 0, fov = 70, aspect = 1, at = [0, 0, 0]) {
       previewing = yaw !== null && yaw !== undefined;
       if (!previewing) return void (lastYaw = null);
+      material.uniforms.uCentre.value.set(0, 0, 0);
+      centred = true;
+      camera.position.set(...at);
       camera.rotation.set(pitch * DEG, -yaw * DEG, 0, 'YXZ');
       camera.fov = fov;
       camera.aspect = aspect;

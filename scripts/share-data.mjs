@@ -31,7 +31,7 @@ const PARALLEL = 5;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const originals = process.argv.includes('--originals');
 const sentFile = path.join(root, 'data', '.r2-sent'); // one "key<TAB>bytes" line per object in the bucket
-const TYPES = { '.jpg': 'image/jpeg', '.json': 'application/json', '.csv': 'text/csv' };
+const TYPES = { '.jpg': 'image/jpeg', '.png': 'image/png', '.json': 'application/json', '.csv': 'text/csv' };
 const typeOf = (file) => TYPES[path.extname(file)] ?? 'application/octet-stream';
 
 // The two sets, as [key in the bucket, file on disk]. `list` is the key of the
@@ -55,6 +55,8 @@ function localSet() {
     ...panos.map((p) => [`web/panos/${p.id}.jpg`, path.join(pub, 'panos', `${p.id}.jpg`)]),
     // Thumbnails only matter to the viewer, which only shows panoramas in the graph.
     ...graph.nodes.map((n) => [`web/panos/thumbs/${n.id}.jpg`, path.join(pub, 'panos', 'thumbs', `${n.id}.jpg`)]),
+    // Depth maps for the headset (npm run depth), where they have been made.
+    ...graph.nodes.map((n) => [`web/panos/depth/${n.id}.png`, path.join(pub, 'panos', 'depth', `${n.id}.png`)]),
   ].filter(([, file]) => fs.existsSync(file));
   // panos.json without the panoramas that are not shared.
   const listed = path.join(root, 'data', '.r2-panos.json');

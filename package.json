@@ -6,6 +6,7 @@
   "scripts": {
     "prepare-data": "node scripts/prepare-data.mjs",
     "embed": "node scripts/embed.mjs",
+    "depth": "node scripts/depth.mjs",
     "build-graph": "node scripts/build-graph.mjs",
     "dev": "vite",
     "build": "vite build",
