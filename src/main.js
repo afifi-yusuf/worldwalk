@@ -11,6 +11,7 @@ import { initMap } from './map.js';
 import { initPlanner } from './planner.js';
 import { initXr } from './xr.js';
 import { initMotion } from './motion.js';
+import { initXray } from './xray.js';
 
 // The viewer treats rotation as a line, not a circle: `travel` is the
 // unwrapped heading in radians and keeps growing as you turn. A journey cuts
@@ -282,6 +283,7 @@ const state = {
 };
 let graph = null;
 let planner = null;
+let search = null; // which way of scoring seams the trips use: a key of graph.modes
 let map = null;
 let journey = null; // { stops, km, from, to, cities }
 let mode = 'plan'; // 'plan' while choosing a trip, 'travel' once under way
@@ -448,6 +450,8 @@ const ui = {
   stops: document.querySelector('#ribbon .stops'),
   tuneToggle: $('tuneToggle'),
   tuning: $('tuning'),
+  xrayToggle: $('xrayToggle'),
+  xray: $('xray'),
   showSeams: $('showSeams'),
   autoRotate: $('autoRotate'),
   curved: $('curved'),
@@ -586,11 +590,19 @@ canvas.addEventListener(
   { passive: false }
 );
 
+// The tuning drawer and the seam x-ray share a place: opening one closes the other.
 function setTuning(open) {
   ui.tuning.hidden = !open;
   ui.tuneToggle.setAttribute('aria-expanded', String(open));
+  if (open) setXray(false);
+}
+function setXray(open) {
+  ui.xray.hidden = !open;
+  ui.xrayToggle.setAttribute('aria-expanded', String(open));
+  if (open) setTuning(false);
 }
 ui.tuneToggle.addEventListener('click', () => setTuning(ui.tuning.hidden));
+ui.xrayToggle.addEventListener('click', () => setXray(ui.xray.hidden));
 
 window.addEventListener('keydown', (e) => {
   const typing = e.target instanceof HTMLInputElement && e.target.type !== 'checkbox' && e.target.type !== 'radio';
@@ -598,7 +610,12 @@ window.addEventListener('keydown', (e) => {
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (key === 'l') return setLook(state.look + 1);
   if (key === 't') return setTuning(ui.tuning.hidden);
-  if (key === 'Escape') return setTuning(false);
+  if (key === 'x') return setXray(ui.xray.hidden);
+  if (key === 'Escape') {
+    setTuning(false);
+    setXray(false);
+    return;
+  }
   if (mode !== 'travel') return;
   if (key === 'ArrowLeft' || key === 'ArrowRight') {
     keys.add(key);
@@ -824,6 +841,32 @@ const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) 
 let last = performance.now();
 let dim = 0.5;
 
+// The seam the view is nearest, for the x-ray: which panoramas meet, where, at
+// what cost, and the pictures themselves once both have loaded.
+let xray = null;
+function updateXray(k) {
+  if (!xray) return;
+  if (mode !== 'travel' || route.length < 2) return xray.update(null);
+  const from = route.stop(k);
+  const imageOf = (pano) => {
+    const entry = cache.get(pano.id);
+    return entry?.ready ? entry.texture.image : null;
+  };
+  xray.update({
+    key: `${search}:${from.node}:${route.stop(k + 1).node}:${from.exit}:${from.entry}`,
+    a: from.node,
+    b: route.stop(k + 1).node,
+    exit: from.exit,
+    entry: from.entry,
+    cost: from.cost,
+    mode: search,
+    number: k + 1,
+    count: route.length - 1,
+    imageA: imageOf(route.pano(k)),
+    imageB: imageOf(route.pano(k + 1)),
+  });
+}
+
 // Driven by the renderer's animation loop, which is the headset's own frame
 // loop while presenting (the page's requestAnimationFrame stops then).
 function render(now, xrFrame) {
@@ -885,7 +928,7 @@ function render(now, xrFrame) {
   u.uTanHalfFov.value = Math.tan(state.fov / 2);
   u.uSeam.value = clamp(seamHeading - state.travel, -FAR, FAR);
   u.uBlend.value = state.blend;
-  u.uShowSeam.value = ui.showSeams.checked ? 1 : 0;
+  u.uShowSeam.value = ui.showSeams.checked || !ui.xray.hidden ? 1 : 0;
   u.uCurve.value = fit && ui.curved.checked ? fit.curve : straight;
   u.uGainA.value = fit && ui.matchColour.checked ? fit.gainA : ONE;
   u.uGainB.value = fit && ui.matchColour.checked ? fit.gainB : ONE;
@@ -916,6 +959,7 @@ function render(now, xrFrame) {
   }
 
   updateHud(current);
+  if (!ui.xray.hidden) updateXray(k);
   if (mode === 'travel') {
     updateRibbon(current);
     // The map's flight is tied to the seam: it leaves as the seam comes into
@@ -1002,8 +1046,9 @@ async function start() {
     return planners.get(name);
   };
   const wantedSearch = new URLSearchParams(location.search).get('search') ?? stored('worldwalk.search');
-  let search = available.includes(wantedSearch) ? wantedSearch : available[0];
+  search = available.includes(wantedSearch) ? wantedSearch : available[0];
   planner = plannerFor(search);
+  xray = initXray({ panel: ui.xray, graph, thumb: (node) => `${PANO_BASE}/thumbs/${graph.nodes[node].id}.jpg` });
 
   setLook(Math.max(0, LOOKS.findIndex((look) => look.name === stored('worldwalk.look'))));
 
