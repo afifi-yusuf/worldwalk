@@ -94,7 +94,10 @@ export function initXr({ renderer, material, geometry, button }) {
     const current = renderer.xr.getSession();
     if (current) return void current.end();
     try {
-      await renderer.xr.setSession(await navigator.xr.requestSession('immersive-vr'));
+      // three.js draws through a projection layer whenever the browser has
+      // layers, and that needs the feature asked for, as its VRButton does.
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['layers'] });
+      await renderer.xr.setSession(session);
     } catch (error) {
       console.error('Could not enter VR', error);
     }
