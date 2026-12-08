@@ -598,11 +598,15 @@ kbd {
   border-radius: 6px;
   cursor: pointer;
 }
-#tools button:hover,
+#tools button:not([aria-disabled='true']):hover,
 #tools button[aria-pressed='true'],
 #tools button[aria-expanded='true'] {
   color: var(--ink);
   background: var(--panel);
+}
+#tools button[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: default;
 }
 #lookName {
   color: var(--ink);

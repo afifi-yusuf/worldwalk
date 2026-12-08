@@ -152,12 +152,19 @@ export function initXr({ renderer, material, geometry, button, onSelect }) {
 
   const label = () => (button.textContent = renderer.xr.isPresenting ? 'Exit VR' : 'Enter VR');
   label();
-  button.hidden = true;
-  navigator.xr
-    ?.isSessionSupported('immersive-vr')
-    .then((supported) => (button.hidden = !supported))
-    .catch(() => {});
+  // Shown everywhere so it can be found, but greyed out, with the reason on
+  // hover, until the browser says it can show VR; a headset that connects
+  // while the page is open brings it on.
+  const available = (supported) => {
+    button.setAttribute('aria-disabled', String(!supported));
+    button.title = supported ? '' : 'Needs a VR headset';
+  };
+  const check = () => navigator.xr?.isSessionSupported('immersive-vr').then(available).catch(() => {});
+  available(false);
+  check();
+  navigator.xr?.addEventListener?.('devicechange', check);
   button.addEventListener('click', async () => {
+    if (button.getAttribute('aria-disabled') === 'true') return;
     const current = renderer.xr.getSession();
     if (current) return void current.end();
     try {
