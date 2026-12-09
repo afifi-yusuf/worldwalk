@@ -8,6 +8,14 @@ across 71 represented cities. It is shared in the `worldwalk-data` Cloudflare
 R2 bucket as both the active `web/graph.json` and the reproducible named snapshot
 `web/graphs/graph-r2-diverse-v3.json`.
 
+Keep this branch's current ranking behavior when rebuilding or deploying. It
+ranks panoramas primarily by technical usefulness (clear, usable views for
+transitions) and then selects for GPS + DINO visual diversity. It does **not**
+rank the main pool by touristiness or landmark appeal. Scenic scoring is only a
+small controlled quota/tie-breaker so routes can retain some visual interest
+without returning to the older plaza- and landmark-heavy behavior. Use
+`npm run build-diverse`, not the legacy appeal-selection configuration.
+
 The merged R2 snapshot preserves the previous data and adds the new prepared
 panoramas: 9,297 Mapillary panoramas in the combined catalog, plus reusable
 CLIP and DINO caches for 9,372 IDs under `web/clip/` and `web/dino/`.
@@ -22,12 +30,14 @@ node scripts/share-data.mjs pull
 npm run dev
 ```
 
-The deployed site does not read R2 dynamically. Its owner must run `npm run
-deploy` after pulling to rebuild Cloudflare Pages with the new active graph and
-images. There is no need to rerun preparation, embeddings or graph construction
-for this handoff. `share-data.mjs push --merge --graph <file>` now supports a
-dry run, merged manifests/catalogs, named graph snapshots, resumable uploads,
-and either Wrangler or S3-compatible R2 credentials.
+The deployed site does not read R2 dynamically. Its owner must deploy from this
+branch (or merge this branch's viewer and routing changes first), then run `npm
+run deploy` after pulling. Updating only `graph.json` from the older viewer
+branch would not preserve all of the current route-ranking behavior. There is
+no need to rerun preparation, embeddings or graph construction for this
+handoff. `share-data.mjs push --merge --graph <file>` now supports a dry run,
+merged manifests/catalogs, named graph snapshots, resumable uploads, and either
+Wrangler or S3-compatible R2 credentials.
 
 ## Project Overview
 
