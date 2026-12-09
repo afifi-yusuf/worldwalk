@@ -1,5 +1,34 @@
 # worldwalk
 
+## Latest handoff
+
+This branch's current stable result is `graph-r2-diverse-v3.json`: the diverse
+quality/GPS/DINO selection over the expanded dataset, with 3,550 panorama nodes
+across 71 represented cities. It is shared in the `worldwalk-data` Cloudflare
+R2 bucket as both the active `web/graph.json` and the reproducible named snapshot
+`web/graphs/graph-r2-diverse-v3.json`.
+
+The merged R2 snapshot preserves the previous data and adds the new prepared
+panoramas: 9,297 Mapillary panoramas in the combined catalog, plus reusable
+CLIP and DINO caches for 9,372 IDs under `web/clip/` and `web/dino/`.
+`web/files.txt` is the complete pull manifest and is published last. Wait until
+the uploader reports `Done.` before pulling.
+
+To update a teammate's checkout after the upload completes:
+
+```bash
+npm install
+node scripts/share-data.mjs pull
+npm run dev
+```
+
+The deployed site does not read R2 dynamically. Its owner must run `npm run
+deploy` after pulling to rebuild Cloudflare Pages with the new active graph and
+images. There is no need to rerun preparation, embeddings or graph construction
+for this handoff. `share-data.mjs push --merge --graph <file>` now supports a
+dry run, merged manifests/catalogs, named graph snapshots, resumable uploads,
+and either Wrangler or S3-compatible R2 credentials.
+
 ## Project Overview
 
 Our goal is to create an interactive 360° panorama viewer that allows users to travel between geographically distant locations by continuously rotating their view.
@@ -89,6 +118,69 @@ For several identical start/destination pairs, inspect:
 
 The current qualitative result is that diverse selection produces the most
 natural seams. This is not yet a formal user study.
+
+### Download a broader downtown dataset locally
+
+The original downloader samples around named landmarks. This branch also has a
+resumable downtown-grid downloader that tops underrepresented existing cities
+up to 50 raw panoramas and adds 32 new global cities. It stays within roughly
+3 km of each downtown centre and requires full 4096 px panoramas. Selection
+first prefers 150 m spacing and two images per sequence; where coverage cannot
+fill the target it relaxes to 100 m/five and finally 60 m/eight. The later
+GPS+DINO graph selection removes remaining redundancy. Add `--strict` to keep
+only the first tier. For a deliberately large candidate pool, `--fill` uses
+additional unique Mapillary IDs after the spatial/sequence tiers are exhausted;
+the graph still selects its final diverse subset.
+
+In Bash or WSL, paste the Mapillary token without saving it to a file or shell
+history:
+
+```bash
+read -s -p "Mapillary token: " MAPILLARY_TOKEN; echo
+export MAPILLARY_TOKEN
+```
+
+Discover candidates first; this makes API requests but downloads no images:
+
+```bash
+npm run download-downtown -- --discover
+```
+
+Review `data/mapillary/downtown-candidates.json`, then download exactly that
+plan:
+
+```bash
+npm run download-downtown
+```
+
+Both commands are resumable and exact Mapillary IDs already in `panos.csv` are
+skipped. Nothing is uploaded to R2. Useful narrower runs include:
+
+```bash
+# Only add the newly configured cities.
+npm run download-downtown -- --discover --new-only
+
+# Only top up selected cities.
+npm run download-downtown -- --discover --cities "Shanghai,Cape Town,Dublin"
+
+# Change the target or downtown radius.
+npm run download-downtown -- --discover --target 60 --radius-km 4
+```
+
+After downloading, process only the new files and build a separately named
+graph:
+
+```bash
+npm run prepare-data
+npm run embed
+GRAPH_FILE=graph-r2-diverse-v2.json npm run build-diverse
+npm run use-graph -- graph-r2-diverse-v2.json
+npm run dev
+```
+
+`prepare-data` and `embed` reuse existing output; only new panorama IDs require
+CLIP-image and DINO image inference. Do not run `share-data.mjs push` until the
+new local dataset and Cloudflare bucket size have been reviewed.
 
 ## Changes on this experimental branch
 
@@ -252,12 +344,67 @@ search to reduce graph-build time; omit it to build all four comparison modes.
 
 1. `npm install`
 2. Get the panoramas, one of:
-   - `node scripts/share-data.mjs pull` downloads everything the viewer needs from our Cloudflare R2 bucket: the upright 4096 px panoramas, thumbnails, `graph.json` and the CLIP data (about 4.4 GB). No account or token needed, and you can skip straight to step 6. Add `--originals` for the full-size originals of the first 1,200 panoramas instead. `push` uploads; it needs `wrangler login` on the account that owns the bucket and refuses to take the bucket past 9 GB (the free tier is 10).
+   - `node scripts/share-data.mjs pull` downloads everything the viewer needs from our Cloudflare R2 bucket: the upright 4096 px panoramas, thumbnails, active and named graphs, and the CLIP/DINO caches. No account or token is needed, and you can skip straight to step 6. Add `--originals` to pull the separately published full-size originals.
    - `node scripts/download-mapillary.mjs --discover` then `node scripts/download-mapillary.mjs` collects 360° panoramas within a few hundred metres of the landmarks listed in `scripts/landmarks.mjs` (needs `MAPILLARY_TOKEN` in `secrets.env`; about 2,800 panoramas and 8 GB for roughly 160 landmarks in 59 cities). Each comes with a position, compass heading, camera rotation, landmark and contributor credit. Downloads add to what is already there.
 3. `npm run prepare-data` builds upright 4096×2048 copies and thumbnails into `public/panos/`. Panoramas from tilted cameras are re-projected level using Mapillary's reconstructed camera rotation; ones tilted more than 25° are skipped.
 4. `npm run embed` runs two pretrained models on the CPU over 12 perspective views of every panorama (about 440 MB fetched from Hugging Face the first time). CLIP (ViT-B/32) gives an embedding per view plus separate technical-quality and scenic scores. DINOv2 (ViT-S/14) gives a descriptor for each of 45 seam headings: the mean of its patch features inside the strip a seam there would cover.
 5. `npm run build-graph` chooses panoramas according to `SELECTION_MODE` and, for every pair in different cities, finds the two headings at which they join best. A seam is scored on pixels (difference inside the strip the blend covers) plus content (how unlike the two sides are to a model). By default the search runs four times, with the content term off, from CLIP, from DINOv2 and from both, over the same panoramas. In each mode every panorama keeps its best seam to every other city. The result defaults to `public/graph.json`, or the name supplied through `GRAPH_FILE`.
 6. `npm run dev` and open the printed URL.
+
+### Publishing a merged R2 snapshot
+
+Select the graph explicitly when publishing. The dry run reads the live R2
+manifest and catalog, merges them with the local Mapillary data by panorama ID,
+and verifies that every graph node has a panorama, thumbnail, CLIP embedding and
+DINO embedding. It does not upload anything:
+
+```bash
+node scripts/share-data.mjs push --merge \
+  --graph graph-r2-diverse-v3.json \
+  --dry-run
+```
+
+After reviewing the counts, publish with the same command without
+`--dry-run`:
+
+```bash
+node scripts/share-data.mjs push --merge \
+  --graph graph-r2-diverse-v3.json
+```
+
+The selected file is uploaded as both `web/graph.json` and
+`web/graphs/graph-r2-diverse-v3.json`. Existing R2 panorama keys and catalog
+records are retained, while local metadata wins for duplicate panorama IDs.
+CLIP and DINO caches are included. Data objects upload first and the
+deduplicated `web/files.txt` manifest is replaced last, so interrupted uploads
+cannot publish references to missing files.
+
+For the team's S3-compatible R2 credentials, keep `CLOUDFLARE_TOKEN` in the
+gitignored `secrets.env`, then configure the current shell. Use the access-key
+ID and endpoint supplied by the bucket owner; do not commit either credential:
+
+```bash
+set -a
+source secrets.env
+set +a
+
+export AWS_ACCESS_KEY_ID="<provided access-key ID>"
+export AWS_SECRET_ACCESS_KEY="$(python3 -c 'import hashlib,os; print(hashlib.sha256(os.environ["CLOUDFLARE_TOKEN"].encode()).hexdigest())')"
+export AWS_DEFAULT_REGION=auto
+export R2_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com"
+```
+
+When `R2_ENDPOINT` is set, `share-data.mjs` uploads through the AWS CLI. Test
+read access without changing the bucket:
+
+```bash
+aws s3 cp s3://worldwalk-data/web/files.txt /tmp/worldwalk-r2-files.txt \
+  --endpoint-url "$R2_ENDPOINT" \
+  --only-show-errors
+```
+
+Without `R2_ENDPOINT`, the script falls back to Wrangler and its
+`CLOUDFLARE_API_TOKEN` authentication.
 
 ### Local ordinary-street experiment
 

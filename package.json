@@ -13,6 +13,7 @@
     "select-graph": "node scripts/select-graph.mjs",
     "gallery-modes": "node scripts/retrieval-mode-gallery.mjs",
     "gallery-panoramas": "node scripts/panorama-catalog-gallery.mjs",
+    "download-downtown": "node scripts/download-mapillary-downtown.mjs",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
