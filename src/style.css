@@ -983,6 +983,33 @@ fieldset.modes {
   cursor: default;
 }
 
+#citySearch {
+  box-sizing: border-box;
+  width: 100%;
+  flex: none;
+  padding: 0.5em 0.8em;
+  font: 400 1rem/1.4 var(--body);
+  color: var(--ink);
+  background: oklch(1 0 0 / 0.05);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  appearance: none;
+}
+#citySearch::placeholder {
+  color: var(--ink-soft);
+}
+#citySearch:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 1px;
+}
+.cityChip[hidden] {
+  display: none;
+}
+.noCity {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--ink-soft);
+}
 #cities {
   flex: 1 1 0;
   min-height: 7rem;

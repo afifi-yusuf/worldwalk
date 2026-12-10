@@ -14,6 +14,7 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
     to: $('toSlot'),
     swap: $('swap'),
     list: $('cities'),
+    search: $('citySearch'),
     summary: $('summary'),
     takeoff: $('takeoff'),
     surprise: $('surprise'),
@@ -50,6 +51,48 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
     buttons.set(i, button);
   }
 
+  // ---- search ----
+  // Typing narrows the list; Enter takes the first city left. Accents and case
+  // are ignored, so "sao" finds São Paulo.
+  const plain = (text) => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const names = new Map(order.map((i) => [i, plain(cities[i].name)]));
+  const none = document.createElement('p');
+  none.className = 'noCity';
+  none.hidden = true;
+  el.list.append(none);
+  function matches() {
+    const query = plain(el.search.value);
+    // Names that start with what was typed come before ones that merely contain it.
+    const starts = order.filter((i) => names.get(i).split(/[\s-]+/).some((word) => word.startsWith(query)) || names.get(i).startsWith(query));
+    return query ? [...starts, ...order.filter((i) => !starts.includes(i) && names.get(i).includes(query))] : order;
+  }
+  function filter() {
+    const found = matches();
+    const shown = new Set(found);
+    for (const [i, button] of buttons) button.hidden = !shown.has(i);
+    // Best match first while searching, alphabetical otherwise.
+    for (const i of found) el.list.append(buttons.get(i));
+    none.textContent = `No city matches “${el.search.value.trim()}”.`;
+    none.hidden = found.length > 0;
+    el.list.scrollTop = 0;
+  }
+  el.search.addEventListener('input', filter);
+  el.search.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && el.search.value) {
+      el.search.value = '';
+      filter();
+      e.stopPropagation();
+    }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const found = matches();
+    if (!el.search.value.trim() || !found.length) return;
+    pick(found[0]);
+    el.search.value = '';
+    filter();
+  });
+  const focusSearch = () => window.matchMedia('(pointer: fine)').matches && el.search.focus(); // not on phones: the keyboard would cover the list
+
   const km = (value) => `${Math.round(value).toLocaleString()} km`;
   function hoursApart(a, b) {
     const x = zoneOffset(cities[a].tz);
@@ -71,6 +114,7 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
   function update(vary = 0) {
     fillSlot(el.from, from, active === 'from');
     fillSlot(el.to, to, active === 'to');
+    el.search.placeholder = active === 'from' ? 'Search for a start city' : 'Search for a destination';
     for (const [i, button] of buttons) {
       button.classList.toggle('from', i === from);
       button.classList.toggle('to', i === to);
@@ -110,10 +154,12 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
     if (startNode !== undefined) return; // the start is where you are standing
     active = 'from';
     update();
+    focusSearch();
   });
   el.to.addEventListener('click', () => {
     active = 'to';
     update();
+    focusSearch();
   });
   el.swap.addEventListener('click', () => {
     if (startNode !== undefined) return;
@@ -143,6 +189,8 @@ export function initPlanner({ graph, planner, thumb, onPreview, onSelection, onS
       to = null;
       active = from === null ? 'from' : 'to';
       el.from.disabled = el.swap.disabled = startNode !== undefined;
+      el.search.value = '';
+      filter();
       update();
     },
     // Plan again with whatever is chosen (the seams on offer have changed).
